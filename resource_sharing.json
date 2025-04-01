@@ -1,0 +1,11 @@
+{
+  "type": "resource_request",
+  "from": "peer1",
+  "to": "peer2",
+  "resources": {
+      "cpu": "2 cores",
+      "gpu": "NVIDIA GTX 1080",
+      "memory": "4GB",
+      "storage": "10GB"
+  }
+}
