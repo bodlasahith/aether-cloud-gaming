@@ -2,9 +2,10 @@
 #define RESOURCE_MONITOR_H
 
 struct ResourceStatus {
-    float cpuUsage;
-    float memoryUsage;
-    // Add fields for GPU usage and storage info as needed.
+    float cpuUsage;      // in percentage
+    float memoryUsage;   // in percentage
+    float gpuUsage;      // in percentage (queried via NVML)
+    float storageUsage;  // in percentage used of the main drive
 };
 
 ResourceStatus getResourceStatus();
