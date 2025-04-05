@@ -10,4 +10,10 @@ struct ResourceStatus {
 
 ResourceStatus getResourceStatus();
 
+bool getCPUUsage(float &cpuUsage);
+bool getMemoryUsage(float &memoryUsage);
+bool getStorageUsage(float &storageUsage);
+bool getGPUUsage(float &gpuUsage);
+ResourceStatus getResourceStatus();
+
 #endif

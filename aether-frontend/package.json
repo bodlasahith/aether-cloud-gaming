@@ -1,5 +1,5 @@
 {
-  "name": "aether",
+  "name": "aether-frontend",
   "version": "0.1.0",
   "private": true,
   "dependencies": {
