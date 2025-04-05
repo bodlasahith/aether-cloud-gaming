@@ -16,4 +16,4 @@ module reset
 module load cuda
 
 echo -e "job $SLURM_JOBID is starting on `hostname`\n\n"
-srun ./AetherClient --host >> aether.out
+srun ./AetherClient --host >> aether_host.out

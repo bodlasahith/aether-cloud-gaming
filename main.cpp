@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 // Destination for UDP streaming
-const char* DEST_IP = "127.0.0.1";
+const char* DEST_IP = "141.142.253.43";
 const int DEST_PORT = 5000;
 const int BUFFER_SIZE = 65536; // Buffer size for UDP packets
 
@@ -380,13 +380,20 @@ void runClient(std::string hostIp) {
         return;
     }
 
+    std::cout << "Codec opened successfully!" << std::endl;
+    std::cout << "Starting UDP receiver..." << std::endl;
+
     AVPacket* packet = av_packet_alloc();
+    std::cout << "Packet allocated!" << std::endl;
     AVFrame* frame = av_frame_alloc();
+    std::cout << "Frame allocated!" << std::endl;
     AVFrame* rgbFrame = av_frame_alloc();
+    std::cout << "RGB Frame allocated!" << std::endl;
 
     struct SwsContext* swsCtx = nullptr;
     uint8_t* rgbBuffer = nullptr;
 
+    std::cout << "Setting up OpenCV window..." << std::endl;
     // UDP Socket setup
     int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
     sockaddr_in servaddr {};
@@ -394,7 +401,11 @@ void runClient(std::string hostIp) {
     servaddr.sin_port = htons(DEST_PORT);
     servaddr.sin_addr.s_addr = INADDR_ANY;
 
+    // Bind the socket to the address and port
+    std::cout << "Binding socket to address and port..." << std::endl;
+
     if (bind(sockfd, (struct sockaddr*)&servaddr, sizeof(servaddr)) < 0) {
+        std::cout << "Bind failed!" << std::endl;
         perror("bind failed");
         return;
     }
