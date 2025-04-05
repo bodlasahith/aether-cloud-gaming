@@ -1,7 +1,7 @@
 #!/bin/bash
-#SBATCH --job-name="aether"
-#SBATCH --output="aether.out"
-#SBATCH --error="aether.err"
+#SBATCH --job-name="aether_client"
+#SBATCH --output="aether_client.out"
+#SBATCH --error="aether_client.err"
 #SBATCH --partition=gpuA40x4
 #SBATCH --mem=4G
 #SBATCH --nodes=1
@@ -16,4 +16,4 @@ module reset
 module load cuda
 
 echo -e "job $SLURM_JOBID is starting on `hostname`\n\n"
-srun ./AetherClient --host >> aether.out
+srun ./AetherClient --client >> aether.out
