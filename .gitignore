@@ -11,6 +11,8 @@
 # production
 /build/aether_host.err
 /build/aether_host.out
+/build/aether_client.out
+/build/aether_client.err
 /build/AetherClient
 
 # misc
