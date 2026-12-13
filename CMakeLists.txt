@@ -1,47 +1,45 @@
-cmake_minimum_required(VERSION 3.10)
-project(AetherClient)
+cmake_minimum_required(VERSION 3.16)
+project(AetherClient CXX)
 
-# Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
-# Define paths
-set(FFMPEG_DIR "$ENV{HOME}/ffmpeg_build")
-set(OpenCV_DIR "$ENV{HOME}/opencv_build/lib/cmake/opencv4")
-set(CUDA_DIR "$ENV{HOME}/cuda")
-set(HPC_SDK_DIR "$ENV{HOME}/nvidia/hpc_sdk")
+option(AETHER_WITH_OPENCV "Show the received stream in an OpenCV window" ON)
+option(AETHER_WITH_NVML "Report GPU usage via NVML (NVIDIA driver)" ON)
 
-# Include directories
-include_directories(${FFMPEG_DIR}/include ${CUDA_DIR}/include ${HPC_SDK_DIR}/Linux_x86_64/23.7/cuda/include)
-include_directories(${OpenCV_INCLUDE_DIRS})
+# FFmpeg via pkg-config. build_libs.sh installs into $HOME, so look there too.
+list(APPEND CMAKE_PREFIX_PATH "$ENV{HOME}" "$ENV{HOME}/ffmpeg_build")
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavformat libavutil libswscale)
 
-# Link directories
-link_directories(${FFMPEG_DIR}/lib ${CUDA_DIR}/lib64 ${HPC_SDK_DIR}/Linux_x86_64/23.7/cuda/lib64)
+add_executable(AetherClient main.cpp resource_monitor.cpp)
+target_link_libraries(AetherClient PRIVATE PkgConfig::FFMPEG)
 
-# Find packages
-find_package(CUDA REQUIRED)
-find_package(OpenCV REQUIRED)
+if(AETHER_WITH_OPENCV)
+  # build_libs.sh puts OpenCV's CMake config here.
+  list(APPEND CMAKE_PREFIX_PATH "$ENV{HOME}/opencv_build")
+  find_package(OpenCV QUIET COMPONENTS core imgproc highgui)
+  if(OpenCV_FOUND)
+    target_compile_definitions(AetherClient PRIVATE AETHER_WITH_OPENCV)
+    target_include_directories(AetherClient PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(AetherClient PRIVATE ${OpenCV_LIBS})
+    message(STATUS "Aether: OpenCV ${OpenCV_VERSION} found, client can display video")
+  else()
+    message(STATUS "Aether: OpenCV not found, client will run headless")
+  endif()
+endif()
 
-# Source files
-set(SOURCE_FILES
-    main.cpp
-    resource_monitor.cpp
-)
-
-# Create executable
-add_executable(AetherClient ${SOURCE_FILES})
-
-# Link libraries
-target_link_libraries(AetherClient
-    -lnvidia-ml
-    -lavcodec -lavformat -lavutil -lswscale
-    ${CUDA_LIBRARIES}
-)
-target_link_libraries(AetherClient 
-    ${OpenCV_LIBS}
-)
-
-# Print debug info
-message(STATUS "FFmpeg Directory: ${FFMPEG_DIR}")
-message(STATUS "CUDA Directory: ${CUDA_DIR}")
-message(STATUS "HPC SDK Directory: ${HPC_SDK_DIR}")
+if(AETHER_WITH_NVML)
+  # NVML ships with the NVIDIA driver (library) and the CUDA toolkit (header).
+  find_package(CUDAToolkit QUIET)
+  find_path(NVML_INCLUDE_DIR nvml.h HINTS ${CUDAToolkit_INCLUDE_DIRS} $ENV{CUDA_HOME}/include $ENV{HOME}/cuda/include)
+  find_library(NVML_LIBRARY nvidia-ml HINTS ${CUDAToolkit_LIBRARY_DIR} ${CUDAToolkit_LIBRARY_DIR}/stubs $ENV{CUDA_HOME}/lib64/stubs)
+  if(NVML_INCLUDE_DIR AND NVML_LIBRARY)
+    target_compile_definitions(AetherClient PRIVATE AETHER_WITH_NVML)
+    target_include_directories(AetherClient PRIVATE ${NVML_INCLUDE_DIR})
+    target_link_libraries(AetherClient PRIVATE ${NVML_LIBRARY})
+    message(STATUS "Aether: NVML found, GPU usage enabled")
+  else()
+    message(STATUS "Aether: NVML not found, GPU usage will read 0%")
+  endif()
+endif()

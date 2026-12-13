@@ -121,7 +121,14 @@
     }
 #endif
 
-// GPU usage using NVML (works on both Windows and Linux if NVML is installed)
+// GPU usage using NVML (works on both Windows and Linux if NVML is installed).
+// Built only when CMake finds NVML (AETHER_WITH_NVML); otherwise reports 0%.
+#ifndef AETHER_WITH_NVML
+bool getGPUUsage(float &gpuUsage) {
+    gpuUsage = 0.0f;
+    return false;
+}
+#else
 #include <nvml.h>
 bool getGPUUsage(float &gpuUsage) {
     static bool nvmlInitialized = false;
@@ -151,6 +158,7 @@ bool getGPUUsage(float &gpuUsage) {
     gpuUsage = static_cast<float>(utilization.gpu);
     return true;
 }
+#endif
 
 ResourceStatus getResourceStatus() {
     ResourceStatus status;

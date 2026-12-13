@@ -2,6 +2,12 @@
 #include <thread>
 #include <chrono>
 #include <vector>
+#include <string>
+#include <cstring>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <algorithm>
 #include "resource_monitor.h"
 
 // Include FFmpeg headers (ensure C linkage)
@@ -23,8 +29,13 @@ extern "C" {
     #include <sys/socket.h>
     #include <netinet/in.h>
     #include <arpa/inet.h>
-    #include <opencv2/opencv.hpp>
     #include <unistd.h>
+#endif
+
+// The client only opens a window when built with OpenCV (CMake option
+// AETHER_WITH_OPENCV). Without it, or with --headless, it decodes and logs.
+#ifdef AETHER_WITH_OPENCV
+    #include <opencv2/opencv.hpp>
 #endif
 
 // Windows Desktop Duplication API includes
@@ -36,13 +47,40 @@ extern "C" {
     #pragma comment(lib, "dxgi.lib")
 #endif
 
-// Destination for UDP streaming
-const char* DEST_IP = "141.142.253.43";
-const int DEST_PORT = 5000;
-const int BUFFER_SIZE = 65536; // Buffer size for UDP packets
+const int DEFAULT_PORT = 5000;
+const int BUFFER_SIZE = 65536; // Max UDP datagram we read
+
+// ---------------------------------------------------------------------------
+// Wire format. One encoded H.264 packet (one video frame) is split into chunks
+// small enough to fit a typical 1500-byte MTU, so large keyframes don't fail
+// with EMSGSIZE or get IP-fragmented. Each datagram is:
+//   [frame_id u32][chunk_index u16][chunk_count u16][payload <= CHUNK_PAYLOAD]
+// all big-endian. The client reassembles a frame once every chunk arrived and
+// drops frames that are incomplete when a newer frame_id shows up.
+// ---------------------------------------------------------------------------
+const size_t CHUNK_HEADER = 8;
+const size_t CHUNK_PAYLOAD = 1200;
+
+static void putU32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static void putU16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
+static uint32_t getU32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+static uint16_t getU16(const uint8_t* p) { return uint16_t((p[0] << 8) | p[1]); }
+
+struct HostOptions {
+    std::string destIp;
+    int port = DEFAULT_PORT;
+    int width = 1280, height = 720, fps = 30;
+    long maxFrames = -1;  // -1 = run forever
+};
+
+struct ClientOptions {
+    int port = DEFAULT_PORT;
+    bool headless = false;
+    long maxFrames = -1;  // exit after this many decoded frames
+};
 
 // Initialize a UDP socket and destination address.
-int initUDPSocket(struct sockaddr_in &destAddr) {
+int initUDPSocket(struct sockaddr_in &destAddr, const std::string& destIp, int port) {
 #ifdef _WIN32
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2,2), &wsaData) != 0) {
@@ -55,18 +93,21 @@ int initUDPSocket(struct sockaddr_in &destAddr) {
          std::cerr << "Failed to create socket" << std::endl;
          return -1;
     }
+    std::memset(&destAddr, 0, sizeof(destAddr));
     destAddr.sin_family = AF_INET;
-    destAddr.sin_port = htons(DEST_PORT);
-    destAddr.sin_addr.s_addr = inet_addr(DEST_IP);
+    destAddr.sin_port = htons(port);
+    if (inet_pton(AF_INET, destIp.c_str(), &destAddr.sin_addr) != 1) {
+         std::cerr << "Invalid destination IPv4 address: " << destIp << std::endl;
+         return -1;
+    }
     return sock;
 }
 
-// Initialize an FFmpeg H.264 encoder.
+// Initialize an FFmpeg H.264 encoder tuned for low latency.
 AVCodecContext* initEncoder(int width, int height, int fps) {
-    // avcodec_register_all();
     const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_H264);
     if (!codec) {
-         std::cerr << "H264 codec not found" << std::endl;
+         std::cerr << "H264 encoder not found (FFmpeg needs libx264 or another H.264 encoder)" << std::endl;
          return nullptr;
     }
     AVCodecContext *c = avcodec_alloc_context3(codec);
@@ -74,19 +115,25 @@ AVCodecContext* initEncoder(int width, int height, int fps) {
          std::cerr << "Could not allocate video codec context" << std::endl;
          return nullptr;
     }
-    c->bit_rate = 400000;
+    c->bit_rate = 2000000;
     c->width = width;
     c->height = height;
-    c->time_base = (AVRational){1, fps};
-    c->framerate = (AVRational){fps, 1};
-    c->gop_size = 10;
-    c->max_b_frames = 1;
+    c->time_base = AVRational{1, fps};
+    c->framerate = AVRational{fps, 1};
+    c->gop_size = fps;        // one keyframe per second so a late client can join
+    c->max_b_frames = 0;      // B-frames add a frame of latency
     c->pix_fmt = AV_PIX_FMT_YUV420P;
+    // x264: no lookahead buffering. Ignored by encoders that don't have these options.
+    av_opt_set(c->priv_data, "preset", "ultrafast", 0);
+    av_opt_set(c->priv_data, "tune", "zerolatency", 0);
+    // Put SPS/PPS in every keyframe so the client can start decoding mid-stream.
+    av_opt_set(c->priv_data, "x264-params", "repeat-headers=1", 0);
     if (avcodec_open2(c, codec, NULL) < 0) {
          std::cerr << "Could not open codec" << std::endl;
          avcodec_free_context(&c);
          return nullptr;
     }
+    std::cout << "Encoder: " << codec->name << " " << width << "x" << height << " @ " << fps << " fps" << std::endl;
     return c;
 }
 
@@ -244,8 +291,10 @@ AVFrame* captureFrame(int width, int height) {
     return frame;
 }
 #else
-// Linux (or fallback) dummy capture implementation.
+// Linux (or fallback): no screen capture yet. Generates a moving test pattern
+// (a bright bar sliding across a gradient) so the stream is visibly alive.
 AVFrame* captureFrame(int width, int height) {
+    static long frameIndex = 0;
     AVFrame* frame = av_frame_alloc();
     if (!frame) return nullptr;
     frame->format = AV_PIX_FMT_YUV420P;
@@ -255,200 +304,240 @@ AVFrame* captureFrame(int width, int height) {
          av_frame_free(&frame);
          return nullptr;
     }
+    int barX = (frameIndex * 8) % width;
     for (int y = 0; y < height; y++) {
-         memset(frame->data[0] + y * frame->linesize[0], 128, width);
+         uint8_t* row = frame->data[0] + y * frame->linesize[0];
+         for (int x = 0; x < width; x++) {
+              bool inBar = x >= barX && x < barX + width / 16;
+              row[x] = inBar ? 235 : (uint8_t)(16 + (x * 200) / width);
+         }
     }
-    for (int y = 0; y < height/2; y++) {
-         memset(frame->data[1] + y * frame->linesize[1], 64, width/2);
-         memset(frame->data[2] + y * frame->linesize[2], 64, width/2);
+    for (int y = 0; y < height / 2; y++) {
+         std::memset(frame->data[1] + y * frame->linesize[1], 96 + (frameIndex % 64), width / 2);
+         std::memset(frame->data[2] + y * frame->linesize[2], 160, width / 2);
     }
+    frame->pts = frameIndex++;
     return frame;
 }
 #endif
 
-// Encode the captured frame and send it over UDP.
-bool encodeAndSendFrame(AVFrame* frame, AVCodecContext* enc_ctx, int sock, struct sockaddr_in &destAddr) {
-    if (avcodec_send_frame(enc_ctx, frame) < 0) {
-         std::cerr << "Error sending frame for encoding" << std::endl;
-         return false;
+// Split one encoded packet into chunks and send them. Returns false on a socket error.
+bool sendChunked(int sock, const sockaddr_in& destAddr, uint32_t frameId, const uint8_t* data, size_t size) {
+    size_t count = (size + CHUNK_PAYLOAD - 1) / CHUNK_PAYLOAD;
+    if (count == 0 || count > 0xFFFF) {
+        std::cerr << "Encoded frame too large to send (" << size << " bytes)" << std::endl;
+        return false;
     }
-    AVPacket pkt;
-    av_init_packet(&pkt);
-    pkt.data = NULL;
-    pkt.size = 0;
-    int ret = avcodec_receive_packet(enc_ctx, &pkt);
-    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-         return false;
-    } else if (ret < 0) {
-         std::cerr << "Error during encoding" << std::endl;
-         return false;
+    uint8_t dgram[CHUNK_HEADER + CHUNK_PAYLOAD];
+    for (size_t i = 0; i < count; i++) {
+        size_t off = i * CHUNK_PAYLOAD;
+        size_t len = std::min(CHUNK_PAYLOAD, size - off);
+        putU32(dgram, frameId);
+        putU16(dgram + 4, (uint16_t)i);
+        putU16(dgram + 6, (uint16_t)count);
+        std::memcpy(dgram + CHUNK_HEADER, data + off, len);
+        if (sendto(sock, (const char*)dgram, (int)(CHUNK_HEADER + len), 0,
+                   (const struct sockaddr*)&destAddr, sizeof(destAddr)) < 0) {
+            perror("sendto");
+            return false;
+        }
     }
-    // Send the encoded packet via UDP.
-    int sent = sendto(sock, (const char*)pkt.data, pkt.size, 0, (struct sockaddr*)&destAddr, sizeof(destAddr));
-    if (sent < 0) {
-         std::cerr << "Failed to send packet over UDP" << std::endl;
-         av_packet_unref(&pkt);
-         return false;
-    }
-    std::cout << "Encoded frame sent, packet size: " << pkt.size << " bytes." << std::endl;
-    av_packet_unref(&pkt);
     return true;
 }
 
-void runHost() {
-    std::cout << "Starting Aether Streaming Module with Capture, Encoding, and UDP Streaming..." << std::endl;
-    
-    // Pause briefly to allow resource monitoring baselines to initialize.
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    
-    // Streaming and encoding settings.
-    int width = 1920, height = 1080, fps = 30;
-    AVCodecContext* encoder = initEncoder(width, height, fps);
+// Encode the captured frame (or flush with frame == nullptr) and send every
+// packet the encoder produces. Returns the number of packets sent, or -1.
+int encodeAndSendFrame(AVFrame* frame, AVCodecContext* enc_ctx, int sock, const sockaddr_in& destAddr, uint32_t& nextFrameId) {
+    if (avcodec_send_frame(enc_ctx, frame) < 0) {
+         std::cerr << "Error sending frame for encoding" << std::endl;
+         return -1;
+    }
+    AVPacket* pkt = av_packet_alloc();
+    int sent = 0;
+    while (true) {
+        int ret = avcodec_receive_packet(enc_ctx, pkt);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
+        if (ret < 0) {
+            std::cerr << "Error during encoding" << std::endl;
+            sent = -1;
+            break;
+        }
+        bool ok = sendChunked(sock, destAddr, nextFrameId++, pkt->data, pkt->size);
+        av_packet_unref(pkt);
+        if (!ok) { sent = -1; break; }
+        sent++;
+    }
+    av_packet_free(&pkt);
+    return sent;
+}
+
+void runHost(const HostOptions& opt) {
+    std::cout << "Aether host: streaming to " << opt.destIp << ":" << opt.port << std::endl;
+
+    AVCodecContext* encoder = initEncoder(opt.width, opt.height, opt.fps);
     if (!encoder) {
         std::cerr << "Failed to initialize encoder" << std::endl;
         return;
     }
-    
-    // Initialize UDP socket.
+
     struct sockaddr_in destAddr;
-    int sock = initUDPSocket(destAddr);
+    int sock = initUDPSocket(destAddr, opt.destIp, opt.port);
     if (sock < 0) {
         avcodec_free_context(&encoder);
         std::cerr << "Failed to initialize UDP socket" << std::endl;
         return;
     }
-    
-    // Main loop: capture, encode, stream, and display resource status.
-    while (true) {
-        ResourceStatus status = getResourceStatus();
-        std::cout << "Resource Status - CPU: " << status.cpuUsage << "%, "
-                << "Memory: " << status.memoryUsage << "%, "
-                << "GPU: " << status.gpuUsage << "%, "
-                << "Storage: " << status.storageUsage << "%" << std::endl;
-        
-        // Capture a frame using the platform-specific implementation.
-        AVFrame* frame = captureFrame(width, height);
+
+    uint32_t nextFrameId = 0;
+    auto frameInterval = std::chrono::microseconds(1000000 / opt.fps);
+    auto nextTick = std::chrono::steady_clock::now();
+    for (long n = 0; opt.maxFrames < 0 || n < opt.maxFrames; n++) {
+        if (n % opt.fps == 0) {
+            ResourceStatus status = getResourceStatus();
+            std::cout << "Resource Status - CPU: " << status.cpuUsage << "%, "
+                      << "Memory: " << status.memoryUsage << "%, "
+                      << "GPU: " << status.gpuUsage << "%, "
+                      << "Storage: " << status.storageUsage << "%" << std::endl;
+        }
+
+        AVFrame* frame = captureFrame(opt.width, opt.height);
         if (!frame) {
             std::cerr << "Failed to capture frame" << std::endl;
-            continue;
+            break;
         }
-        
-        // Optionally: if your encoder requires YUV420P and the captured frame is BGRA,
-        // use FFmpeg's swscale API here to convert the frame format.
-        // For simplicity, this example assumes the encoder accepts the input.
-        
-        // Encode and stream the captured frame via UDP.
-        encodeAndSendFrame(frame, encoder, sock, destAddr);
-        
-        // Free the frame after processing.
+        // NOTE: the Windows capture path produces BGRA; it still needs an
+        // sws_scale conversion to YUV420P before this encoder will accept it.
+        encodeAndSendFrame(frame, encoder, sock, destAddr, nextFrameId);
         av_frame_free(&frame);
-        
-        // Sleep to maintain the desired frame rate.
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000 / fps));
-    }
-    
-    // Cleanup (unreachable in this infinite loop; add signal handling as needed).
-    avcodec_free_context(&encoder);
 
-    #ifdef _WIN32
-        closesocket(sock);
-        WSACleanup();
-    #else
-        close(sock);
-    #endif
+        nextTick += frameInterval;
+        std::this_thread::sleep_until(nextTick);
+    }
+    encodeAndSendFrame(nullptr, encoder, sock, destAddr, nextFrameId);  // flush
+    std::cout << "Host done: sent " << nextFrameId << " encoded frames." << std::endl;
+
+    avcodec_free_context(&encoder);
+#ifdef _WIN32
+    closesocket(sock);
+    WSACleanup();
+#else
+    close(sock);
+#endif
 }
 
-void runClient(std::string hostIp) {
-    std::cout << "Starting Aether Client, connecting to " << hostIp << "..." << std::endl;
-
-    // avcodec_register_all();
-
+#ifndef _WIN32
+void runClient(const ClientOptions& opt) {
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!codec) {
-        std::cerr << "H.264 codec not found!" << std::endl;
+        std::cerr << "H.264 decoder not found!" << std::endl;
         return;
     }
-
     AVCodecContext* codecCtx = avcodec_alloc_context3(codec);
-    if (!codecCtx) {
-        std::cerr << "Could not allocate codec context!" << std::endl;
+    if (!codecCtx || avcodec_open2(codecCtx, codec, nullptr) < 0) {
+        std::cerr << "Could not open H.264 decoder!" << std::endl;
         return;
     }
 
-    if (avcodec_open2(codecCtx, codec, nullptr) < 0) {
-        std::cerr << "Could not open codec!" << std::endl;
-        return;
+    bool display = !opt.headless;
+#ifndef AETHER_WITH_OPENCV
+    if (display) {
+        std::cout << "Built without OpenCV: running headless (decode + log only)." << std::endl;
+        display = false;
     }
-
-    std::cout << "Codec opened successfully!" << std::endl;
-    std::cout << "Starting UDP receiver..." << std::endl;
+#endif
 
     AVPacket* packet = av_packet_alloc();
-    std::cout << "Packet allocated!" << std::endl;
     AVFrame* frame = av_frame_alloc();
-    std::cout << "Frame allocated!" << std::endl;
     AVFrame* rgbFrame = av_frame_alloc();
-    std::cout << "RGB Frame allocated!" << std::endl;
-
     struct SwsContext* swsCtx = nullptr;
     uint8_t* rgbBuffer = nullptr;
 
-    std::cout << "Setting up OpenCV window..." << std::endl;
-    // UDP Socket setup
     int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
     sockaddr_in servaddr {};
     servaddr.sin_family = AF_INET;
-    servaddr.sin_port = htons(DEST_PORT);
+    servaddr.sin_port = htons(opt.port);
     servaddr.sin_addr.s_addr = INADDR_ANY;
-
-    // Bind the socket to the address and port
-    std::cout << "Binding socket to address and port..." << std::endl;
-
-    if (bind(sockfd, (struct sockaddr*)&servaddr, sizeof(servaddr)) < 0) {
-        std::cout << "Bind failed!" << std::endl;
+    if (sockfd < 0 || bind(sockfd, (struct sockaddr*)&servaddr, sizeof(servaddr)) < 0) {
         perror("bind failed");
         return;
     }
+    // Bigger receive buffer: a keyframe arrives as a burst of chunks.
+    int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    std::cout << "Aether client: listening on UDP port " << opt.port << "..." << std::endl;
 
-    std::cout << "Receiver is listening on port " << DEST_PORT << "...\n";
+    std::vector<uint8_t> buffer(BUFFER_SIZE);
+    // Reassembly state for the frame currently arriving.
+    bool haveFrame = false;
+    uint32_t curId = 0;
+    uint16_t curCount = 0, curReceived = 0;
+    std::vector<std::vector<uint8_t>> chunks;
+    std::vector<bool> got;
+    long decoded = 0, assembled = 0, dropped = 0;
+    auto start = std::chrono::steady_clock::now();
+    bool stop = false;
 
-    uint8_t buffer[BUFFER_SIZE];
+    while (!stop) {
+        ssize_t n = recv(sockfd, buffer.data(), buffer.size(), 0);
+        if (n < 0) { perror("recv failed"); break; }
+        if ((size_t)n < CHUNK_HEADER) continue;
+        uint32_t id = getU32(buffer.data());
+        uint16_t idx = getU16(buffer.data() + 4);
+        uint16_t count = getU16(buffer.data() + 6);
+        if (count == 0 || idx >= count) continue;
 
-    while (true) {
-        ssize_t bytes_received = recv(sockfd, buffer, sizeof(buffer), 0);
-        if (bytes_received < 0) {
-            perror("recv failed");
-            break;
+        if (!haveFrame || id != curId) {
+            if (haveFrame && (int32_t)(id - curId) < 0) continue;  // stale chunk from an older frame
+            if (haveFrame && curReceived < curCount) dropped++;      // previous frame never completed
+            haveFrame = true;
+            curId = id; curCount = count; curReceived = 0;
+            chunks.assign(count, {});
+            got.assign(count, false);
         }
+        if (count != curCount || got[idx]) continue;
+        chunks[idx].assign(buffer.begin() + CHUNK_HEADER, buffer.begin() + n);
+        got[idx] = true;
+        if (++curReceived < curCount) continue;
 
+        // Frame complete: hand the whole H.264 packet to the decoder.
+        size_t total = 0;
+        for (auto& c : chunks) total += c.size();
         av_packet_unref(packet);
-        av_new_packet(packet, bytes_received);
-        memcpy(packet->data, buffer, bytes_received);
+        if (av_new_packet(packet, (int)total) < 0) break;
+        size_t off = 0;
+        for (auto& c : chunks) { std::memcpy(packet->data + off, c.data(), c.size()); off += c.size(); }
+        assembled++;
 
-        if (avcodec_send_packet(codecCtx, packet) == 0) {
-            while (avcodec_receive_frame(codecCtx, frame) == 0) {
+        if (avcodec_send_packet(codecCtx, packet) != 0) continue;
+        while (avcodec_receive_frame(codecCtx, frame) == 0) {
+            decoded++;
+            if (decoded == 1 || decoded % 30 == 0) {
+                double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                std::cout << "Decoded " << decoded << " frames (" << frame->width << "x" << frame->height
+                          << "), " << dropped << " incomplete dropped, " << secs << " s" << std::endl;
+            }
+#ifdef AETHER_WITH_OPENCV
+            if (display) {
                 if (!swsCtx) {
-                    swsCtx = sws_getContext(
-                        frame->width, frame->height, (AVPixelFormat)frame->format,
-                        frame->width, frame->height, AV_PIX_FMT_BGR24,
-                        SWS_BILINEAR, nullptr, nullptr, nullptr
-                    );
-
+                    swsCtx = sws_getContext(frame->width, frame->height, (AVPixelFormat)frame->format,
+                                            frame->width, frame->height, AV_PIX_FMT_BGR24,
+                                            SWS_BILINEAR, nullptr, nullptr, nullptr);
                     int numBytes = av_image_get_buffer_size(AV_PIX_FMT_BGR24, frame->width, frame->height, 1);
-                    rgbBuffer = (uint8_t*)av_malloc(numBytes * sizeof(uint8_t));
+                    rgbBuffer = (uint8_t*)av_malloc(numBytes);
                     av_image_fill_arrays(rgbFrame->data, rgbFrame->linesize, rgbBuffer, AV_PIX_FMT_BGR24,
                                          frame->width, frame->height, 1);
                 }
-
-                sws_scale(swsCtx, frame->data, frame->linesize, 0, frame->height,
-                          rgbFrame->data, rgbFrame->linesize);
-
+                sws_scale(swsCtx, frame->data, frame->linesize, 0, frame->height, rgbFrame->data, rgbFrame->linesize);
                 cv::Mat img(frame->height, frame->width, CV_8UC3, rgbFrame->data[0], rgbFrame->linesize[0]);
                 cv::imshow("Aether Client Stream", img);
-                if (cv::waitKey(1) == 27) break; // ESC key to stop
+                if (cv::waitKey(1) == 27) stop = true;  // ESC
             }
+#endif
+            if (opt.maxFrames > 0 && decoded >= opt.maxFrames) stop = true;
         }
     }
+    std::cout << "Client done: " << assembled << " frames reassembled, " << decoded
+              << " decoded, " << dropped << " incomplete dropped." << std::endl;
 
     av_packet_free(&packet);
     av_frame_free(&frame);
@@ -458,28 +547,70 @@ void runClient(std::string hostIp) {
     if (swsCtx) sws_freeContext(swsCtx);
     close(sockfd);
 }
+#endif
+
+static void usage() {
+    std::cerr <<
+        "Usage:\n"
+        "  AetherClient --host <client_ip> [--port N] [--size WxH] [--fps N] [--frames N]\n"
+        "  AetherClient --client [--port N] [--headless] [--frames N]\n"
+        "\n"
+        "The host encodes frames (Linux: a test pattern) as H.264 and sends them over\n"
+        "UDP to <client_ip>:<port>. The client listens on <port> (default 5000),\n"
+        "reassembles, decodes, and shows them (if built with OpenCV) or logs them.\n";
+}
 
 int main(int argc, char* argv[]) {
-    if (argc < 2) {
-        std::cerr << "Usage: ./AetherClient --host OR ./AetherClient --client <host_ip>\n";
-        return 1;
-    }
-
+    if (argc < 2) { usage(); return 1; }
     std::string mode = argv[1];
 
+    auto intArg = [&](int& i, const char* name) -> long {
+        if (i + 1 >= argc) { std::cerr << name << " needs a value\n"; std::exit(1); }
+        return std::strtol(argv[++i], nullptr, 10);
+    };
+
     if (mode == "--host") {
-        runHost();
-    } else if (mode == "--client") {
-        if (argc < 3) {
-            std::cerr << "Usage: ./AetherClient --client <host_ip>\n";
+        if (argc < 3 || argv[2][0] == '-') {
+            std::cerr << "--host needs the client's IP address, e.g. --host 127.0.0.1\n";
             return 1;
         }
-        std::string hostIp = argv[2];
-        runClient(hostIp);
+        HostOptions opt;
+        opt.destIp = argv[2];
+        for (int i = 3; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "--port") opt.port = (int)intArg(i, "--port");
+            else if (a == "--fps") opt.fps = (int)intArg(i, "--fps");
+            else if (a == "--frames") opt.maxFrames = intArg(i, "--frames");
+            else if (a == "--size" && i + 1 < argc && std::sscanf(argv[++i], "%dx%d", &opt.width, &opt.height) == 2) {}
+            else { usage(); return 1; }
+        }
+        if (opt.fps <= 0 || opt.width <= 0 || opt.height <= 0 || opt.width % 2 || opt.height % 2) {
+            std::cerr << "fps must be > 0 and size must be positive even numbers\n";
+            return 1;
+        }
+        runHost(opt);
+    } else if (mode == "--client") {
+#ifdef _WIN32
+        std::cerr << "The client is Linux-only for now.\n";
+        return 1;
+#else
+        ClientOptions opt;
+        for (int i = 2; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "--port") opt.port = (int)intArg(i, "--port");
+            else if (a == "--headless") opt.headless = true;
+            else if (a == "--frames") opt.maxFrames = intArg(i, "--frames");
+            else if (i == 2 && a[0] != '-') {
+                // Older invocations passed the host IP here; the client only listens.
+                std::cerr << "Note: --client no longer takes a host IP (the host sends to the client). Ignoring " << a << "\n";
+            }
+            else { usage(); return 1; }
+        }
+        runClient(opt);
+#endif
     } else {
-        std::cerr << "Invalid argument. Use --host or --client <host_ip>" << std::endl;
+        usage();
         return 1;
     }
-
     return 0;
 }
