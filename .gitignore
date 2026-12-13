@@ -8,12 +8,13 @@
 # testing
 /coverage
 
-# production
-/build/aether_host.err
-/build/aether_host.out
-/build/aether_client.out
-/build/aether_client.err
-/build/AetherClient
+# C++ build output (CMake)
+/build/
+/scripts/slurm/*.out
+/scripts/slurm/*.err
+
+# Python
+__pycache__/
 
 # misc
 .DS_Store

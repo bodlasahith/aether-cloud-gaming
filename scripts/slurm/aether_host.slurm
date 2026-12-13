@@ -16,4 +16,6 @@ module reset
 module load cuda
 
 echo -e "job $SLURM_JOBID is starting on `hostname`\n\n"
-srun ./AetherClient --host >> aether_host.out
+# CLIENT_IP: the client job's node IP (see aether_client.out).
+# Submit with: sbatch --export=ALL,CLIENT_IP=<ip> aether_host.slurm
+srun ../../build/AetherClient --host "${CLIENT_IP:?set CLIENT_IP}" --frames 300

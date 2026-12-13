@@ -16,4 +16,7 @@ module reset
 module load cuda
 
 echo -e "job $SLURM_JOBID is starting on `hostname`\n\n"
-srun ./AetherClient --client "141.142.140.205" >> aether_client.out
+# Compute nodes have no display, so run headless. Start this job first, then
+# pass this node's IP to the host job (printed below).
+hostname -I
+srun ../../build/AetherClient --client --headless --frames 300

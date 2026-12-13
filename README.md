@@ -1,92 +1,87 @@
-# 📦 Aether — P2P Cloud Gaming Framework
+# Aether: P2P Cloud Gaming Framework
 
-Aether is a peer-to-peer GPU/CPU/memory resource sharing system designed to enable low-latency cloud gaming by allowing users to "borrow" computational resources from each other. Inspired by systems like NVIDIA GeForce Now, Aether allows seamless frame capture, encoding, and streaming between peers.
+Aether is an experiment in peer-to-peer cloud gaming: one machine (the **host**) captures and encodes frames as H.264 and streams them over UDP to another machine (the **client**), which decodes and displays them. The longer-term idea is letting users "borrow" GPU/CPU/memory from each other, the way GeForce Now rents out datacenter GPUs.
 
-## ⚙️ Setup Instructions
+## Status
 
-### 1. Clone the repository
+| Piece | State |
+| --- | --- |
+| H.264 encode → UDP → decode (Linux) | **Works.** Tested host → client over loopback at 1280×720/30 fps. Frames are split into MTU-sized chunks and reassembled. |
+| Screen capture (Linux) | Not yet. The host streams a moving test pattern. |
+| Screen capture (Windows, Desktop Duplication API) | Code exists in `main.cpp` but is **untested**. It outputs BGRA, which still needs converting to YUV420P before encoding, and the client side is POSIX-only. |
+| Client display | OpenCV window if OpenCV is found at build time; otherwise headless (decode + log). |
+| Resource monitor | CPU, memory and disk on Linux/Windows; GPU via NVML when available. Printed by the host once a second. |
+| Signaling server + React frontend | A WebSocket relay and a page that sends a sample resource request. Not yet connected to the C++ streamer. |
+| Audio, authentication, peer discovery, NAT traversal | Not started. |
 
-```bash
-git clone https://github.com/yourusername/aether.git
-cd aether
-```
+## Build (Linux)
 
-### 2. Install Python 3.11+ with Pyenv (Recommended)
-
-We recommend using [`pyenv`](https://github.com/pyenv/pyenv) to manage your Python versions, especially if you want to upgrade Python only in your home directory:
-
-#### 💡 Pyenv Installation on Linux/macOS:
-
-```bash
-rm -rf /u/USER/.pyenv
-curl https://pyenv.run | bash
-```
-
-Then add the following lines to your shell config (e.g. `~/.bashrc` or `~/.zshrc`):
+Needs CMake ≥ 3.16, a C++17 compiler, pkg-config and FFmpeg development libraries with an H.264 encoder (libx264). OpenCV and NVML are optional.
 
 ```bash
-export PATH="$HOME/.pyenv/bin:$PATH"
-eval "$(pyenv init --path)"
-eval "$(pyenv virtualenv-init -)"
+# Ubuntu/Debian
+sudo apt install cmake g++ pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
+sudo apt install libopencv-dev        # optional: client video window
+
+cmake -S . -B build
+cmake --build build -j
 ```
 
-Restart your shell and install Python:
+CMake prints whether it found OpenCV and NVML. Disable them with `-DAETHER_WITH_OPENCV=OFF` / `-DAETHER_WITH_NVML=OFF`.
+
+On a cluster without root (e.g. NCSA Delta), `build_libs.sh` builds NASM, FFmpeg and OpenCV into `$HOME`, and CMake looks there automatically.
+
+## Run
 
 ```bash
-pyenv install 3.9.7
-pyenv global 3.9.7
+# Machine B (client): listen on UDP 5000
+./build/AetherClient --client               # add --headless for no window
+
+# Machine A (host): stream to machine B
+./build/AetherClient --host <client_ip>     # --port 5000 --size 1280x720 --fps 30 --frames N
 ```
 
-#### 📦 Windows Users
+The host sends to the client, so the host needs the client's IP and the client's UDP port must be reachable (same network or a forwarded port; there's no NAT traversal yet).
 
-Use `pyenv-win`: https://github.com/pyenv-win/pyenv-win
-
-## 🧱 Building the C++ Backend
-
-Make sure you have CMake, a C++ compiler (MSVC or GCC), and NVML (bundled with NVIDIA drivers).
+Quick check on one machine:
 
 ```bash
-mkdir build
-cd build
-cmake ..
-cmake --build . --config Release
+scripts/loopback_test.sh      # streams 120 frames over 127.0.0.1, expects 90 decoded
 ```
 
-## 🛰️ Running the Signaling Server
+On Slurm, `scripts/slurm/` has a client job (headless; prints its node IP) and a host job (`sbatch --export=ALL,CLIENT_IP=<ip> aether_host.slurm`). Both expect the binary at `build/AetherClient` and are submitted from `scripts/slurm/`. They use the original Delta partition/account; change those for other clusters.
+
+### Signaling server and frontend
 
 ```bash
-python signaling_server.py
+pip install -r requirements.txt
+python signaling_server.py          # ws://localhost:6789 (--host/--port to change)
+
+cd aether-frontend && npm install && npm start
 ```
 
-This will start a WebSocket server on `ws://localhost:8765`.
+Open two browser tabs; "Send Resource Request" in one shows up in the other.
 
-## 🕹️ Running the Client
+## How the stream works
 
-After building, run the executable:
+- **Encoder:** FFmpeg/libx264 with `preset=ultrafast`, `tune=zerolatency`, no B-frames and a keyframe every second. SPS/PPS are repeated on keyframes, so a client that joins late starts decoding at the next keyframe.
+- **Transport:** each encoded frame is sent as UDP datagrams of at most 1,208 bytes: an 8-byte header (`frame_id`, `chunk_index`, `chunk_count`) plus up to 1,200 bytes of H.264. This keeps keyframes under the MTU instead of failing with `EMSGSIZE` or relying on IP fragmentation.
+- **Client:** reassembles chunks per `frame_id`, drops a frame if a newer one starts before it completed, and hands complete frames to the FFmpeg decoder. It logs how many frames were decoded and dropped.
 
-```bash
-./AetherClient.exe --peer-ip <IP_ADDRESS> --mode <send/receive>
+## Layout
+
+```
+main.cpp               host + client (capture, encode, chunked UDP, decode, display)
+resource_monitor.*     CPU / memory / disk / GPU (NVML) usage
+signaling_server.py    WebSocket relay used by the frontend
+aether-frontend/       React app (Create React App)
+build_libs.sh          builds FFmpeg/OpenCV into $HOME for clusters without root
+scripts/               loopback test, Slurm jobs
 ```
 
-## 📸 Features
+## Roadmap
 
-- Windows Desktop Duplication API for efficient frame capture.
-- NVML-based GPU monitoring.
-- UDP-based low-latency frame streaming.
-- WebSocket signaling server for peer connection setup.
-- Modular structure for future extensions (memory sharing, CPU stats, etc.).
-
-## ✅ Requirements
-
-- Python 3.9+
-- CMake 3.18+
-- NVIDIA GPU + drivers
-- Windows 10/11 (Desktop Duplication API support)
-- NVML (included in NVIDIA driver)
-
-## 📚 TODO
-
-- Add audio streaming.
-- Integrate real-time CPU & memory sharing.
-- Build authentication and trust system for P2P sharing.
-- Create a React-based frontend dashboard.
+- Linux screen capture (X11/PipeWire) and the BGRA → YUV420P conversion for the Windows path
+- Use the signaling server to exchange host/client addresses instead of passing IPs by hand
+- Latency measurement (capture timestamp → display) and packet-loss handling (keyframe requests)
+- Audio, authentication and a trust model for sharing resources
