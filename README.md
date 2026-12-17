@@ -89,3 +89,7 @@ scripts/               loopback test, Slurm jobs
 ## Credits
 
 Aether started as a team project by [Rishabh Ranganathan](https://github.com/RishabhRanganathan) and [Sahith Bodla](https://github.com/bodlasahith). Rishabh wrote the original streamer, resource monitor and signaling server; Sahith built the React frontend, the Delta (NCSA) Slurm setup and the working C++ host. The commit history from the original private repository is preserved here.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
