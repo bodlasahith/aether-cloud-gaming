@@ -12,8 +12,9 @@ Aether is an experiment in peer-to-peer cloud gaming: one machine (the **host**)
 | Latency measurement | **Works.** Every frame carries its capture time; the client reports capture-to-decode latency (median / p95 / max). Loopback in the cloud: ~2 ms median at 720p30. Across two machines the number is only as good as their clock sync (NTP/chrony). |
 | Client display | OpenCV window if OpenCV is found at build time; otherwise headless (decode + log). |
 | Resource monitor | CPU, memory and disk on Linux/Windows; GPU via NVML when available. Printed by the host once a second. |
-| Signaling server + React frontend | A WebSocket relay and a page that sends a sample resource request. Not yet connected to the C++ streamer. |
-| Audio, authentication, peer discovery, NAT traversal | Not started. |
+| Signaling (pairing host and client) | **Works.** Both sides join a named room on the WebSocket signaling server; `scripts/aether_connect.py` then starts the stream with the address the server saw, so nobody types an IP. Tested on one machine (loopback and the machine's own LAN address). |
+| React frontend | A page that sends a sample resource request through the signaling server's broadcast. Not connected to the streamer. |
+| Audio, authentication, NAT traversal | Not started. |
 
 ## Build (Linux)
 
@@ -50,10 +51,29 @@ The host captures the whole screen and scales it to `--size`. The client prints 
 
 The host sends to the client, so the host needs the client's IP and the client's UDP port must be reachable (same network or a forwarded port; there's no NAT traversal yet).
 
+### Connect by room name (no IPs)
+
+Run the signaling server somewhere both machines can reach (either machine is fine), then give both sides the same room name:
+
+```bash
+pip install -r requirements.txt
+python signaling_server.py --host 0.0.0.0                       # machine A, B or a third one
+
+# Machine B (client)
+python scripts/aether_connect.py client --signal ws://<server>:6789 --room demo -- --headless
+
+# Machine A (host)
+python scripts/aether_connect.py host --signal ws://<server>:6789 --room demo -- --capture x11
+```
+
+Either side can start first. The client starts `AetherClient --client` and registers its UDP port; when the host joins, the server tells it the client's address and the host starts `AetherClient --host <that address>`. Arguments after `--` go to `AetherClient` (`--frames`, `--size`, `--fps`, `--capture`, `--snapshot`, ...). The address is the one the server saw the client connect from; if that's wrong (server on the client machine sees `127.0.0.1`, VPNs), pass `--advertise-ip <client's LAN IP>` to the client. The protocol (`join` / `joined` / `peer` / `peer_left`) is documented at the top of `signaling_server.py`.
+
 Quick check on one machine:
 
 ```bash
 scripts/loopback_test.sh      # streams 120 frames over 127.0.0.1, expects 90 decoded
+scripts/signaling_test.sh     # same, but paired through the signaling server by room name
+python scripts/test_signaling.py   # signaling protocol checks (no AetherClient needed)
 scripts/x11_capture_test.sh   # starts Xvfb with xclock/xeyes/xlogo, streams it, saves the last frame
 USE_DISPLAY=:0 scripts/x11_capture_test.sh   # same, with your own desktop
 ```
@@ -64,7 +84,7 @@ A frame the client received from the X11 test (virtual 1920×1080 display, scale
 
 On Slurm, `scripts/slurm/` has a client job (headless; prints its node IP) and a host job (`sbatch --export=ALL,CLIENT_IP=<ip> aether_host.slurm`). Both expect the binary at `build/AetherClient` and are submitted from `scripts/slurm/`. They use the original Delta partition/account; change those for other clusters.
 
-### Signaling server and frontend
+### Frontend
 
 ```bash
 pip install -r requirements.txt
@@ -73,7 +93,7 @@ python signaling_server.py          # ws://localhost:6789 (--host/--port to chan
 cd aether-frontend && npm install && npm start
 ```
 
-Open two browser tabs; "Send Resource Request" in one shows up in the other.
+Open two browser tabs; "Send Resource Request" in one shows up in the other. Messages that aren't room `join`s are still broadcast to every connected peer, as before.
 
 ## How the stream works
 
@@ -87,17 +107,16 @@ Open two browser tabs; "Send Resource Request" in one shows up in the other.
 ```
 main.cpp               host + client (capture, encode, chunked UDP, decode, display)
 resource_monitor.*     CPU / memory / disk / GPU (NVML) usage
-signaling_server.py    WebSocket relay used by the frontend
+signaling_server.py    WebSocket signaling: host/client rooms + broadcast relay for the frontend
 aether-frontend/       React app (Create React App)
 build_libs.sh          builds FFmpeg/OpenCV into $HOME for clusters without root
-scripts/               loopback + X11 capture tests, Slurm jobs
+scripts/               aether_connect.py (pair by room), loopback / signaling / X11 tests, Slurm jobs
 docs/                  README images
 ```
 
 ## Roadmap
 
 - Wayland/PipeWire capture, and the BGRA → YUV420P conversion for the Windows path
-- Use the signaling server to exchange host/client addresses instead of passing IPs by hand
 - A two-machine run with latency numbers, and packet-loss handling (keyframe requests)
 - Audio, authentication and a trust model for sharing resources
 
