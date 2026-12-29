@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cerrno>
 #include <algorithm>
 #include <map>
+#include <random>
 #include "resource_monitor.h"
 
 // Include FFmpeg headers (ensure C linkage)
@@ -70,9 +72,22 @@ const int BUFFER_SIZE = 65536; // Max UDP datagram we read
 // on one machine and as good as the clock sync (NTP/chrony) across two.
 // The client reassembles a frame once every chunk arrived and drops frames
 // that are incomplete when a newer frame_id shows up.
+//
+// Loss recovery. H.264 P-frames reference the frame before them, so after a
+// lost frame every later frame decodes against a missing reference (smeared,
+// blocky video) until the next keyframe. The client therefore stops feeding
+// the decoder after a loss (the picture freezes instead of smearing) and sends
+// a keyframe request back to the address the chunks came from:
+//   [magic "AKFR" 4 bytes][last_frame_id u32]
+// It repeats the request every KEYFRAME_REQUEST_INTERVAL_MS until a keyframe
+// arrives. The host polls its socket between frames and encodes the next frame
+// as an IDR frame. A client that joins mid-stream asks for one the same way.
 // ---------------------------------------------------------------------------
 const size_t CHUNK_HEADER = 16;
 const size_t CHUNK_PAYLOAD = 1200;
+const char KEYFRAME_REQUEST_MAGIC[4] = {'A', 'K', 'F', 'R'};
+const size_t KEYFRAME_REQUEST_SIZE = 8;
+const int KEYFRAME_REQUEST_INTERVAL_MS = 100;
 
 static void putU32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 static void putU16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
@@ -88,6 +103,7 @@ struct HostOptions {
     long maxFrames = -1;  // -1 = run forever
     std::string capture = "test";  // "test" (moving pattern) or "x11" (Linux screen)
     std::string display;           // X display for x11 capture, default $DISPLAY
+    bool keyframeRequests = true;  // honour client keyframe requests (--no-recovery turns off)
 };
 
 struct ClientOptions {
@@ -95,7 +111,29 @@ struct ClientOptions {
     bool headless = false;
     long maxFrames = -1;  // exit after this many decoded frames
     std::string snapshot; // write the last decoded frame here as a PPM image
+    double lossPct = 0;   // simulate packet loss: drop this % of received datagrams
+    unsigned lossSeed = 1;
+    bool recovery = true; // freeze + request a keyframe after a loss (--no-recovery: old behaviour)
+    int idleTimeoutS = 0; // stop once no datagram arrived for this long (0 = wait forever)
 };
+
+// True if an Annex-B H.264 packet contains an IDR slice (NAL type 5), i.e. it
+// can be decoded without any earlier frame.
+static bool containsIdr(const uint8_t* d, size_t n) {
+    for (size_t i = 0; i + 3 < n; i++) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+            if ((d[i + 3] & 0x1F) == 5) return true;
+            i += 2;
+        }
+    }
+    return false;
+}
+
+static void sortedStats(std::vector<double> v, double& median, double& p95, double& mx) {
+    std::sort(v.begin(), v.end());
+    auto pct = [&](double q) { return v[std::min(v.size() - 1, (size_t)(q * v.size()))]; };
+    median = pct(0.5); p95 = pct(0.95); mx = v.back();
+}
 
 // Save a decoded frame as a binary PPM (RGB24), for checking what arrived.
 static bool writePPM(const AVFrame* f, const std::string& path) {
@@ -164,6 +202,8 @@ AVCodecContext* initEncoder(int width, int height, int fps) {
     av_opt_set(c->priv_data, "tune", "zerolatency", 0);
     // Put SPS/PPS in every keyframe so the client can start decoding mid-stream.
     av_opt_set(c->priv_data, "x264-params", "repeat-headers=1", 0);
+    // A frame marked AV_PICTURE_TYPE_I (keyframe request) becomes an IDR frame.
+    av_opt_set(c->priv_data, "forced-idr", "1", 0);
     if (avcodec_open2(c, codec, NULL) < 0) {
          std::cerr << "Could not open codec" << std::endl;
          avcodec_free_context(&c);
@@ -533,6 +573,9 @@ bool runHost(const HostOptions& opt) {
     uint32_t nextFrameId = 0;
     std::map<int64_t, int64_t> captureTimes;
     bool captureFailed = false;
+    bool forceKeyframe = false;
+    long keyframeRequests = 0, forcedKeyframes = 0;
+    long lastForcedAt = -1000;
     auto frameInterval = std::chrono::microseconds(1000000 / opt.fps);
     auto nextTick = std::chrono::steady_clock::now();
     for (long n = 0; opt.maxFrames < 0 || n < opt.maxFrames; n++) {
@@ -553,6 +596,14 @@ bool runHost(const HostOptions& opt) {
         if (frame) {
             frame->pts = n;
             captureTimes[n] = av_gettime();  // wall clock, us since epoch
+            // At most one forced keyframe every 3 frames: a burst of requests
+            // for the same loss shouldn't turn the stream into all-IDR.
+            if (forceKeyframe && n - lastForcedAt >= 3) {
+                frame->pict_type = AV_PICTURE_TYPE_I;
+                forceKeyframe = false;
+                lastForcedAt = n;
+                forcedKeyframes++;
+            }
         }
         if (!frame) {
             std::cerr << "Failed to capture frame" << std::endl;
@@ -564,11 +615,31 @@ bool runHost(const HostOptions& opt) {
         encodeAndSendFrame(frame, encoder, sock, destAddr, nextFrameId, captureTimes);
         av_frame_free(&frame);
 
+#ifndef _WIN32
+        // Keyframe requests from the client arrive on the socket we send from.
+        // Only the client we stream to may ask.
+        if (opt.keyframeRequests) {
+            uint8_t req[64];
+            sockaddr_in from {};
+            socklen_t fromLen = sizeof(from);
+            ssize_t r;
+            while ((r = recvfrom(sock, req, sizeof(req), MSG_DONTWAIT, (sockaddr*)&from, &fromLen)) >= 0) {
+                if ((size_t)r == KEYFRAME_REQUEST_SIZE && std::memcmp(req, KEYFRAME_REQUEST_MAGIC, 4) == 0 &&
+                    from.sin_addr.s_addr == destAddr.sin_addr.s_addr) {
+                    keyframeRequests++;
+                    forceKeyframe = true;
+                }
+                fromLen = sizeof(from);
+            }
+        }
+#endif
+
         nextTick += frameInterval;
         std::this_thread::sleep_until(nextTick);
     }
     encodeAndSendFrame(nullptr, encoder, sock, destAddr, nextFrameId, captureTimes);  // flush
-    std::cout << "Host done: sent " << nextFrameId << " encoded frames." << std::endl;
+    std::cout << "Host done: sent " << nextFrameId << " encoded frames, " << keyframeRequests
+              << " keyframe requests received, " << forcedKeyframes << " keyframes forced." << std::endl;
 
     avcodec_free_context(&encoder);
 #ifdef _WIN32
@@ -619,6 +690,10 @@ void runClient(const ClientOptions& opt) {
     // Bigger receive buffer: a keyframe arrives as a burst of chunks.
     int rcvbuf = 4 * 1024 * 1024;
     setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    if (opt.idleTimeoutS > 0) {
+        timeval tv {opt.idleTimeoutS, 0};
+        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
     std::cout << "Aether client: listening on UDP port " << opt.port << "..." << std::endl;
 
     std::vector<uint8_t> buffer(BUFFER_SIZE);
@@ -630,14 +705,57 @@ void runClient(const ClientOptions& opt) {
     std::vector<std::vector<uint8_t>> chunks;
     std::vector<bool> got;
     std::vector<double> latenciesMs;  // capture (host clock) -> decoded (client clock)
-    long decoded = 0, assembled = 0, dropped = 0;
+    long decoded = 0, assembled = 0, dropped = 0, missing = 0;
     auto start = std::chrono::steady_clock::now();
     bool stop = false;
 
+    // Loss simulation (--loss): drop received datagrams at random, before reassembly.
+    std::mt19937 rng(opt.lossSeed);
+    std::uniform_real_distribution<double> uni(0.0, 100.0);
+    long datagrams = 0, simulatedDrops = 0;
+
+    // Loss recovery state. "broken" = the decoder's reference chain is missing a
+    // frame, so only a keyframe can be decoded correctly. The stream starts
+    // broken (nothing decoded yet) but that isn't counted as a loss.
+    using clock = std::chrono::steady_clock;
+    bool broken = true, startup = true;
+    clock::time_point brokenSince = clock::now(), lastRequest {};
+    std::vector<double> recoveryMs;   // loss detected -> next correct frame decoded
+    double firstFrameMs = -1;         // first datagram -> first decoded frame
+    clock::time_point firstDatagram {};
+    long lossEvents = 0, skipped = 0, damaged = 0, requestsSent = 0;
+    sockaddr_in hostAddr {};
+    bool haveHostAddr = false;
+    auto markLoss = [&]() {
+        if (!broken) { broken = true; lossEvents++; brokenSince = clock::now(); lastRequest = {}; }
+    };
+    auto maybeRequestKeyframe = [&](uint32_t lastId) {
+        if (!opt.recovery || !broken || !haveHostAddr) return;
+        auto now = clock::now();
+        if (now - lastRequest < std::chrono::milliseconds(KEYFRAME_REQUEST_INTERVAL_MS)) return;
+        uint8_t req[KEYFRAME_REQUEST_SIZE];
+        std::memcpy(req, KEYFRAME_REQUEST_MAGIC, 4);
+        putU32(req + 4, lastId);
+        if (sendto(sockfd, req, sizeof(req), 0, (sockaddr*)&hostAddr, sizeof(hostAddr)) == (ssize_t)sizeof(req))
+            requestsSent++;
+        lastRequest = now;
+    };
+
     while (!stop) {
-        ssize_t n = recv(sockfd, buffer.data(), buffer.size(), 0);
+        sockaddr_in from {};
+        socklen_t fromLen = sizeof(from);
+        ssize_t n = recvfrom(sockfd, buffer.data(), buffer.size(), 0, (sockaddr*)&from, &fromLen);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && opt.idleTimeoutS > 0) {
+            if (datagrams == 0) continue;  // still waiting for the host to start
+            std::cout << "No data for " << opt.idleTimeoutS << " s, stopping." << std::endl;
+            break;
+        }
         if (n < 0) { perror("recv failed"); break; }
         if ((size_t)n < CHUNK_HEADER) continue;
+        if (datagrams++ == 0) firstDatagram = clock::now();
+        if (opt.lossPct > 0 && uni(rng) < opt.lossPct) { simulatedDrops++; continue; }
+        hostAddr = from;
+        haveHostAddr = true;
         uint32_t id = getU32(buffer.data());
         uint16_t idx = getU16(buffer.data() + 4);
         uint16_t count = getU16(buffer.data() + 6);
@@ -645,7 +763,8 @@ void runClient(const ClientOptions& opt) {
 
         if (!haveFrame || id != curId) {
             if (haveFrame && (int32_t)(id - curId) < 0) continue;  // stale chunk from an older frame
-            if (haveFrame && curReceived < curCount) dropped++;      // previous frame never completed
+            if (haveFrame && curReceived < curCount) { dropped++; markLoss(); }  // previous frame never completed
+            if (haveFrame && id - curId > 1) { missing += id - curId - 1; markLoss(); }  // whole frames lost
             haveFrame = true;
             curId = id; curCount = count; curReceived = 0;
             curCaptureUs = getU64(buffer.data() + 8);
@@ -655,7 +774,7 @@ void runClient(const ClientOptions& opt) {
         if (count != curCount || got[idx]) continue;
         chunks[idx].assign(buffer.begin() + CHUNK_HEADER, buffer.begin() + n);
         got[idx] = true;
-        if (++curReceived < curCount) continue;
+        if (++curReceived < curCount) { maybeRequestKeyframe(curId); continue; }
 
         // Frame complete: hand the whole H.264 packet to the decoder.
         size_t total = 0;
@@ -666,6 +785,21 @@ void runClient(const ClientOptions& opt) {
         for (auto& c : chunks) { std::memcpy(packet->data + off, c.data(), c.size()); off += c.size(); }
         packet->pts = curCaptureUs ? (int64_t)curCaptureUs : AV_NOPTS_VALUE;
         assembled++;
+
+        bool idr = containsIdr(packet->data, packet->size);
+        if (broken && idr) {
+            if (!startup) recoveryMs.push_back(std::chrono::duration<double, std::milli>(clock::now() - brokenSince).count());
+            else firstFrameMs = std::chrono::duration<double, std::milli>(clock::now() - firstDatagram).count();
+            broken = false; startup = false;
+        } else if (broken) {
+            if (opt.recovery) {
+                // Freeze on the last good picture instead of decoding garbage.
+                skipped++;
+                maybeRequestKeyframe(curId);
+                continue;
+            }
+            if (!startup) damaged++;  // decoded on a missing reference (old behaviour)
+        }
 
         if (avcodec_send_packet(codecCtx, packet) != 0) continue;
         while (avcodec_receive_frame(codecCtx, frame) == 0) {
@@ -707,12 +841,27 @@ void runClient(const ClientOptions& opt) {
         }
     }
     std::cout << "Client done: " << assembled << " frames reassembled, " << decoded
-              << " decoded, " << dropped << " incomplete dropped." << std::endl;
+              << " decoded, " << dropped << " incomplete dropped, " << missing << " never arrived." << std::endl;
+    if (opt.lossPct > 0)
+        std::cout << "Simulated loss: dropped " << simulatedDrops << " of " << datagrams << " datagrams ("
+                  << opt.lossPct << "% requested)" << std::endl;
+    if (firstFrameMs >= 0)
+        std::cout << "Time to first picture: " << firstFrameMs << " ms after the first datagram" << std::endl;
+    std::cout << "Loss recovery (" << (opt.recovery ? "freeze + keyframe request" : "off") << "): "
+              << lossEvents << " losses, " << recoveryMs.size() << " recovered";
+    if (!recoveryMs.empty()) {
+        double med, p95, mx;
+        sortedStats(recoveryMs, med, p95, mx);
+        std::cout << ", time to a clean picture median " << med << " ms, p95 " << p95 << " ms, max " << mx << " ms";
+    }
+    if (opt.recovery) std::cout << "; " << skipped << " frames skipped while frozen, " << requestsSent << " keyframe requests sent";
+    else std::cout << "; " << damaged << " frames decoded on a missing reference (visible artifacts)";
+    std::cout << std::endl;
     if (!latenciesMs.empty()) {
-        std::sort(latenciesMs.begin(), latenciesMs.end());
-        auto pct = [&](double q) { return latenciesMs[std::min(latenciesMs.size() - 1, (size_t)(q * latenciesMs.size()))]; };
+        double med, p95, mx;
+        sortedStats(latenciesMs, med, p95, mx);
         std::cout << "Capture-to-decode latency over " << latenciesMs.size() << " frames: median "
-                  << pct(0.5) << " ms, p95 " << pct(0.95) << " ms, max " << latenciesMs.back()
+                  << med << " ms, p95 " << p95 << " ms, max " << mx
                   << " ms (host clock vs client clock; exact on one machine, needs NTP across two)" << std::endl;
     }
 
@@ -730,13 +879,17 @@ static void usage() {
     std::cerr <<
         "Usage:\n"
         "  AetherClient --host <client_ip> [--port N] [--size WxH] [--fps N] [--frames N]\n"
-        "               [--capture test|x11] [--display :0]\n"
+        "               [--capture test|x11] [--display :0] [--no-recovery]\n"
         "  AetherClient --client [--port N] [--headless] [--frames N] [--snapshot out.ppm]\n"
+        "               [--loss PCT] [--loss-seed N] [--no-recovery] [--idle-timeout S]\n"
         "\n"
         "The host captures frames (a test pattern, or the X11 screen with --capture x11;\n"
         "--display defaults to $DISPLAY), encodes them as H.264 and sends them over\n"
         "UDP to <client_ip>:<port>. The client listens on <port> (default 5000),\n"
-        "reassembles, decodes, and shows them (if built with OpenCV) or logs them.\n";
+        "reassembles, decodes, and shows them (if built with OpenCV) or logs them.\n"
+        "After a lost frame the client freezes and asks the host for a keyframe;\n"
+        "--no-recovery restores the old decode-through-loss behaviour. --loss PCT\n"
+        "drops that share of received datagrams at random, to test this locally.\n";
 }
 
 int main(int argc, char* argv[]) {
@@ -762,6 +915,7 @@ int main(int argc, char* argv[]) {
             else if (a == "--frames") opt.maxFrames = intArg(i, "--frames");
             else if (a == "--capture" && i + 1 < argc) opt.capture = argv[++i];
             else if (a == "--display" && i + 1 < argc) opt.display = argv[++i];
+            else if (a == "--no-recovery") opt.keyframeRequests = false;
             else if (a == "--size" && i + 1 < argc && std::sscanf(argv[++i], "%dx%d", &opt.width, &opt.height) == 2) {}
             else { usage(); return 1; }
         }
@@ -790,6 +944,13 @@ int main(int argc, char* argv[]) {
             else if (a == "--headless") opt.headless = true;
             else if (a == "--snapshot" && i + 1 < argc) opt.snapshot = argv[++i];
             else if (a == "--frames") opt.maxFrames = intArg(i, "--frames");
+            else if (a == "--no-recovery") opt.recovery = false;
+            else if (a == "--idle-timeout") opt.idleTimeoutS = (int)intArg(i, "--idle-timeout");
+            else if (a == "--loss-seed") opt.lossSeed = (unsigned)intArg(i, "--loss-seed");
+            else if (a == "--loss" && i + 1 < argc) {
+                opt.lossPct = std::strtod(argv[++i], nullptr);
+                if (opt.lossPct < 0 || opt.lossPct >= 100) { std::cerr << "--loss must be in [0, 100)\n"; return 1; }
+            }
             else if (i == 2 && a[0] != '-') {
                 // Older invocations passed the host IP here; the client only listens.
                 std::cerr << "Note: --client no longer takes a host IP (the host sends to the client). Ignoring " << a << "\n";
