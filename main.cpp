@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <algorithm>
 #include <map>
+#include <deque>
 #include <random>
 #include "resource_monitor.h"
 
@@ -33,6 +34,7 @@ extern "C" {
     #include <netinet/in.h>
     #include <arpa/inet.h>
     #include <unistd.h>
+    #include <poll.h>
 #endif
 
 // Linux screen capture through FFmpeg's x11grab device (libavdevice). CMake
@@ -82,12 +84,36 @@ const int BUFFER_SIZE = 65536; // Max UDP datagram we read
 // It repeats the request every KEYFRAME_REQUEST_INTERVAL_MS until a keyframe
 // arrives. The host polls its socket between frames and encodes the next frame
 // as an IDR frame. A client that joins mid-stream asks for one the same way.
+//
+// Retransmission (NACK). A keyframe costs a freeze of at least one round trip
+// plus a frame interval and a bitrate spike, which is a lot for one lost
+// 1200-byte chunk. So the client first asks for the missing chunks:
+//   [magic "ANAK" 4 bytes][frame_id u32][n u16][chunk_index u16 * n]
+// n == NACK_WHOLE_FRAME (0xFFFF, no indices follow) means "every chunk of
+// this frame" (the whole frame went missing, so the client doesn't know its
+// chunk count). The host keeps the last HOST_HISTORY_FRAMES encoded frames and
+// resends those chunks unchanged. The client delivers frames to the decoder
+// strictly in order and holds later frames while a gap is being repaired; if
+// a frame is still incomplete NACK_WAIT_MS after a newer one showed up
+// (--nack-wait; raised to 2.5 round trips once the client has measured one, so
+// a lost resend can be asked for again, capped at NACK_WAIT_MAX_MS), it gives
+// up on it and falls back to the keyframe request.
 // ---------------------------------------------------------------------------
 const size_t CHUNK_HEADER = 16;
 const size_t CHUNK_PAYLOAD = 1200;
 const char KEYFRAME_REQUEST_MAGIC[4] = {'A', 'K', 'F', 'R'};
 const size_t KEYFRAME_REQUEST_SIZE = 8;
 const int KEYFRAME_REQUEST_INTERVAL_MS = 100;
+const char NACK_MAGIC[4] = {'A', 'N', 'A', 'K'};
+const size_t NACK_HEADER = 10;
+const uint16_t NACK_WHOLE_FRAME = 0xFFFF;
+const size_t NACK_MAX_INDICES = 500;      // keeps a NACK under ~1 KB
+const size_t HOST_HISTORY_FRAMES = 32;    // ~1 s at 30 fps
+const int NACK_WAIT_MS = 60;              // default --nack-wait (minimum hold)
+const int NACK_WAIT_MAX_MS = 250;         // cap on the RTT-adapted hold
+const int NACK_RETRY_MS = 20;             // re-ask for the same chunks after this
+const int NACK_MAX_TRIES = 3;
+const uint32_t MAX_PENDING_FRAMES = 64;   // reorder window on the client
 
 static void putU32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 static void putU16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
@@ -104,6 +130,7 @@ struct HostOptions {
     std::string capture = "test";  // "test" (moving pattern) or "x11" (Linux screen)
     std::string display;           // X display for x11 capture, default $DISPLAY
     bool keyframeRequests = true;  // honour client keyframe requests (--no-recovery turns off)
+    bool retransmit = true;        // answer NACKs from the history (--no-recovery turns off)
 };
 
 struct ClientOptions {
@@ -114,6 +141,9 @@ struct ClientOptions {
     double lossPct = 0;   // simulate packet loss: drop this % of received datagrams
     unsigned lossSeed = 1;
     bool recovery = true; // freeze + request a keyframe after a loss (--no-recovery: old behaviour)
+    bool nack = true;     // ask for missing chunks before giving up on a frame (--no-nack)
+    int nackWaitMs = NACK_WAIT_MS;
+    int rttMs = 0;        // simulate network delay: hold every received datagram this long (--rtt)
     int idleTimeoutS = 0; // stop once no datagram arrived for this long (0 = wait forever)
 };
 
@@ -475,29 +505,45 @@ private:
 };
 #endif
 
+// One encoded frame as sent, kept so lost chunks can be resent.
+struct SentFrame {
+    uint32_t id;
+    uint64_t captureUs;
+    std::vector<uint8_t> data;
+};
+
+static size_t chunkCount(size_t size) { return (size + CHUNK_PAYLOAD - 1) / CHUNK_PAYLOAD; }
+
+// Send chunk i of an encoded frame. Returns false on a socket error.
+static bool sendChunk(int sock, const sockaddr_in& destAddr, uint32_t frameId, uint64_t captureUs,
+                      const uint8_t* data, size_t size, size_t i) {
+    size_t count = chunkCount(size);
+    size_t off = i * CHUNK_PAYLOAD;
+    size_t len = std::min(CHUNK_PAYLOAD, size - off);
+    uint8_t dgram[CHUNK_HEADER + CHUNK_PAYLOAD];
+    putU32(dgram, frameId);
+    putU16(dgram + 4, (uint16_t)i);
+    putU16(dgram + 6, (uint16_t)count);
+    putU64(dgram + 8, captureUs);
+    std::memcpy(dgram + CHUNK_HEADER, data + off, len);
+    if (sendto(sock, (const char*)dgram, (int)(CHUNK_HEADER + len), 0,
+               (const struct sockaddr*)&destAddr, sizeof(destAddr)) < 0) {
+        perror("sendto");
+        return false;
+    }
+    return true;
+}
+
 // Split one encoded packet into chunks and send them. Returns false on a socket error.
 bool sendChunked(int sock, const sockaddr_in& destAddr, uint32_t frameId, uint64_t captureUs,
                  const uint8_t* data, size_t size) {
-    size_t count = (size + CHUNK_PAYLOAD - 1) / CHUNK_PAYLOAD;
+    size_t count = chunkCount(size);
     if (count == 0 || count > 0xFFFF) {
         std::cerr << "Encoded frame too large to send (" << size << " bytes)" << std::endl;
         return false;
     }
-    uint8_t dgram[CHUNK_HEADER + CHUNK_PAYLOAD];
-    for (size_t i = 0; i < count; i++) {
-        size_t off = i * CHUNK_PAYLOAD;
-        size_t len = std::min(CHUNK_PAYLOAD, size - off);
-        putU32(dgram, frameId);
-        putU16(dgram + 4, (uint16_t)i);
-        putU16(dgram + 6, (uint16_t)count);
-        putU64(dgram + 8, captureUs);
-        std::memcpy(dgram + CHUNK_HEADER, data + off, len);
-        if (sendto(sock, (const char*)dgram, (int)(CHUNK_HEADER + len), 0,
-                   (const struct sockaddr*)&destAddr, sizeof(destAddr)) < 0) {
-            perror("sendto");
-            return false;
-        }
-    }
+    for (size_t i = 0; i < count; i++)
+        if (!sendChunk(sock, destAddr, frameId, captureUs, data, size, i)) return false;
     return true;
 }
 
@@ -506,7 +552,8 @@ bool sendChunked(int sock, const sockaddr_in& destAddr, uint32_t frameId, uint64
 // so each packet carries the capture time of the frame it encodes. Returns the
 // number of packets sent, or -1.
 int encodeAndSendFrame(AVFrame* frame, AVCodecContext* enc_ctx, int sock, const sockaddr_in& destAddr,
-                       uint32_t& nextFrameId, std::map<int64_t, int64_t>& captureTimes) {
+                       uint32_t& nextFrameId, std::map<int64_t, int64_t>& captureTimes,
+                       std::deque<SentFrame>* history) {
     if (avcodec_send_frame(enc_ctx, frame) < 0) {
          std::cerr << "Error sending frame for encoding" << std::endl;
          return -1;
@@ -527,7 +574,12 @@ int encodeAndSendFrame(AVFrame* frame, AVCodecContext* enc_ctx, int sock, const 
             captureUs = (uint64_t)it->second;
             captureTimes.erase(captureTimes.begin(), std::next(it));  // drop this and any older entries
         }
-        bool ok = sendChunked(sock, destAddr, nextFrameId++, captureUs, pkt->data, pkt->size);
+        uint32_t id = nextFrameId++;
+        bool ok = sendChunked(sock, destAddr, id, captureUs, pkt->data, pkt->size);
+        if (ok && history) {
+            history->push_back({id, captureUs, std::vector<uint8_t>(pkt->data, pkt->data + pkt->size)});
+            while (history->size() > HOST_HISTORY_FRAMES) history->pop_front();
+        }
         av_packet_unref(pkt);
         if (!ok) { sent = -1; break; }
         sent++;
@@ -576,6 +628,8 @@ bool runHost(const HostOptions& opt) {
     bool forceKeyframe = false;
     long keyframeRequests = 0, forcedKeyframes = 0;
     long lastForcedAt = -1000;
+    std::deque<SentFrame> history;
+    long nacksReceived = 0, chunksResent = 0, chunksUnavailable = 0;
     auto frameInterval = std::chrono::microseconds(1000000 / opt.fps);
     auto nextTick = std::chrono::steady_clock::now();
     for (long n = 0; opt.maxFrames < 0 || n < opt.maxFrames; n++) {
@@ -612,34 +666,66 @@ bool runHost(const HostOptions& opt) {
         }
         // NOTE: the Windows capture path produces BGRA; it still needs an
         // sws_scale conversion to YUV420P before this encoder will accept it.
-        encodeAndSendFrame(frame, encoder, sock, destAddr, nextFrameId, captureTimes);
+        encodeAndSendFrame(frame, encoder, sock, destAddr, nextFrameId, captureTimes,
+                           opt.retransmit ? &history : nullptr);
         av_frame_free(&frame);
 
+        nextTick += frameInterval;
 #ifndef _WIN32
-        // Keyframe requests from the client arrive on the socket we send from.
-        // Only the client we stream to may ask.
-        if (opt.keyframeRequests) {
-            uint8_t req[64];
+        // Until the next frame is due, answer requests from the client. They
+        // arrive on the socket we send from; only the client we stream to may
+        // ask. NACKs are answered right away (that's what keeps a repaired
+        // frame's delay near one round trip); a keyframe request applies to
+        // the next frame.
+        while (opt.keyframeRequests || opt.retransmit) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= nextTick) break;
+            int waitMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(nextTick - now).count();
+            pollfd pfd {sock, POLLIN, 0};
+            if (poll(&pfd, 1, std::max(waitMs, 1)) <= 0) continue;
+            uint8_t req[1500];
             sockaddr_in from {};
             socklen_t fromLen = sizeof(from);
             ssize_t r;
             while ((r = recvfrom(sock, req, sizeof(req), MSG_DONTWAIT, (sockaddr*)&from, &fromLen)) >= 0) {
-                if ((size_t)r == KEYFRAME_REQUEST_SIZE && std::memcmp(req, KEYFRAME_REQUEST_MAGIC, 4) == 0 &&
-                    from.sin_addr.s_addr == destAddr.sin_addr.s_addr) {
+                fromLen = sizeof(from);
+                if (from.sin_addr.s_addr != destAddr.sin_addr.s_addr || r < 4) continue;
+                if (opt.keyframeRequests && (size_t)r == KEYFRAME_REQUEST_SIZE &&
+                    std::memcmp(req, KEYFRAME_REQUEST_MAGIC, 4) == 0) {
                     keyframeRequests++;
                     forceKeyframe = true;
+                } else if (opt.retransmit && (size_t)r >= NACK_HEADER && std::memcmp(req, NACK_MAGIC, 4) == 0) {
+                    nacksReceived++;
+                    uint32_t id = getU32(req + 4);
+                    uint16_t n = getU16(req + 8);
+                    const SentFrame* f = nullptr;
+                    for (auto& h : history) if (h.id == id) { f = &h; break; }
+                    if (!f) { chunksUnavailable++; continue; }  // too old, or never sent
+                    size_t count = chunkCount(f->data.size());
+                    if (n == NACK_WHOLE_FRAME) {
+                        for (size_t i = 0; i < count; i++)
+                            if (sendChunk(sock, destAddr, f->id, f->captureUs, f->data.data(), f->data.size(), i))
+                                chunksResent++;
+                    } else {
+                        if (NACK_HEADER + 2 * (size_t)n > (size_t)r) continue;  // truncated
+                        for (uint16_t k = 0; k < n; k++) {
+                            uint16_t i = getU16(req + NACK_HEADER + 2 * k);
+                            if (i < count &&
+                                sendChunk(sock, destAddr, f->id, f->captureUs, f->data.data(), f->data.size(), i))
+                                chunksResent++;
+                        }
+                    }
                 }
-                fromLen = sizeof(from);
             }
         }
 #endif
-
-        nextTick += frameInterval;
         std::this_thread::sleep_until(nextTick);
     }
-    encodeAndSendFrame(nullptr, encoder, sock, destAddr, nextFrameId, captureTimes);  // flush
+    encodeAndSendFrame(nullptr, encoder, sock, destAddr, nextFrameId, captureTimes, nullptr);  // flush
     std::cout << "Host done: sent " << nextFrameId << " encoded frames, " << keyframeRequests
-              << " keyframe requests received, " << forcedKeyframes << " keyframes forced." << std::endl;
+              << " keyframe requests received, " << forcedKeyframes << " keyframes forced, "
+              << nacksReceived << " NACKs received, " << chunksResent << " chunks resent, "
+              << chunksUnavailable << " NACKs for frames no longer in history." << std::endl;
 
     avcodec_free_context(&encoder);
 #ifdef _WIN32
@@ -690,23 +776,33 @@ void runClient(const ClientOptions& opt) {
     // Bigger receive buffer: a keyframe arrives as a burst of chunks.
     int rcvbuf = 4 * 1024 * 1024;
     setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    if (opt.idleTimeoutS > 0) {
-        timeval tv {opt.idleTimeoutS, 0};
-        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    }
     std::cout << "Aether client: listening on UDP port " << opt.port << "..." << std::endl;
 
     std::vector<uint8_t> buffer(BUFFER_SIZE);
-    // Reassembly state for the frame currently arriving.
-    bool haveFrame = false;
-    uint32_t curId = 0;
-    uint16_t curCount = 0, curReceived = 0;
-    uint64_t curCaptureUs = 0;
-    std::vector<std::vector<uint8_t>> chunks;
-    std::vector<bool> got;
+    using clock = std::chrono::steady_clock;
+    // Reassembly. Frames are delivered to the decoder strictly in frame_id
+    // order; `pending` holds frames still arriving (or waiting behind a gap).
+    // A frame known to exist only because a newer id arrived has count == 0.
+    struct Assembly {
+        uint16_t count = 0, received = 0;
+        uint64_t captureUs = 0;
+        std::vector<std::vector<uint8_t>> chunks;
+        std::vector<bool> got;
+        std::vector<uint8_t> asks;      // how many NACKs included this chunk
+        std::vector<clock::time_point> chunkAskedAt;  // when it was first asked for
+        clock::time_point wholeAskedAt {};
+        uint16_t maxIdx = 0;            // highest chunk index seen so far
+        bool late = false;              // a newer frame has arrived while this one is incomplete
+        clock::time_point lateSince {}, lastNack {};
+        int nacks = 0;
+    };
+    std::map<uint32_t, Assembly> pending;
+    bool started = false;
+    uint32_t nextId = 0;     // next frame to hand to the decoder
+    uint32_t newestId = 0;   // newest frame_id seen
     std::vector<double> latenciesMs;  // capture (host clock) -> decoded (client clock)
     long decoded = 0, assembled = 0, dropped = 0, missing = 0;
-    auto start = std::chrono::steady_clock::now();
+    auto start = clock::now();
     bool stop = false;
 
     // Loss simulation (--loss): drop received datagrams at random, before reassembly.
@@ -717,15 +813,27 @@ void runClient(const ClientOptions& opt) {
     // Loss recovery state. "broken" = the decoder's reference chain is missing a
     // frame, so only a keyframe can be decoded correctly. The stream starts
     // broken (nothing decoded yet) but that isn't counted as a loss.
-    using clock = std::chrono::steady_clock;
     bool broken = true, startup = true;
-    clock::time_point brokenSince = clock::now(), lastRequest {};
+    clock::time_point brokenSince = clock::now(), lastRequest {}, lastDatagram {};
     std::vector<double> recoveryMs;   // loss detected -> next correct frame decoded
     double firstFrameMs = -1;         // first datagram -> first decoded frame
     clock::time_point firstDatagram {};
     long lossEvents = 0, skipped = 0, damaged = 0, requestsSent = 0;
+    // Retransmission stats.
+    long nacksSent = 0, chunksRequested = 0, wholeRequested = 0, duplicates = 0, repaired = 0;
+    std::vector<double> repairMs;     // frame became late -> frame complete
+    // Smoothed round trip (NACK sent -> a resent chunk arrives), so a NACK is
+    // repeated only once its answer is overdue, not every NACK_RETRY_MS.
+    double srttMs = 0;
     sockaddr_in hostAddr {};
     bool haveHostAddr = false;
+    const bool useNack = opt.recovery && opt.nack;
+    auto nackWait = [&]() {
+        if (!useNack) return std::chrono::milliseconds(0);
+        double ms = opt.nackWaitMs;
+        if (ms > 0) ms = std::min<double>(std::max(ms, 2.5 * srttMs), std::max(NACK_WAIT_MAX_MS, opt.nackWaitMs));
+        return std::chrono::milliseconds((int)ms);
+    };
     auto markLoss = [&]() {
         if (!broken) { broken = true; lossEvents++; brokenSince = clock::now(); lastRequest = {}; }
     };
@@ -740,50 +848,30 @@ void runClient(const ClientOptions& opt) {
             requestsSent++;
         lastRequest = now;
     };
-
-    while (!stop) {
-        sockaddr_in from {};
-        socklen_t fromLen = sizeof(from);
-        ssize_t n = recvfrom(sockfd, buffer.data(), buffer.size(), 0, (sockaddr*)&from, &fromLen);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && opt.idleTimeoutS > 0) {
-            if (datagrams == 0) continue;  // still waiting for the host to start
-            std::cout << "No data for " << opt.idleTimeoutS << " s, stopping." << std::endl;
-            break;
+    auto sendNack = [&](uint32_t id, const std::vector<uint16_t>& idx, bool whole) {
+        if (!haveHostAddr) return;
+        uint8_t req[NACK_HEADER + 2 * NACK_MAX_INDICES];
+        std::memcpy(req, NACK_MAGIC, 4);
+        putU32(req + 4, id);
+        size_t n = whole ? 0 : std::min(idx.size(), NACK_MAX_INDICES);
+        putU16(req + 8, whole ? NACK_WHOLE_FRAME : (uint16_t)n);
+        for (size_t k = 0; k < n; k++) putU16(req + NACK_HEADER + 2 * k, idx[k]);
+        size_t len = NACK_HEADER + 2 * n;
+        if (sendto(sockfd, req, len, 0, (sockaddr*)&hostAddr, sizeof(hostAddr)) == (ssize_t)len) {
+            nacksSent++;
+            if (whole) wholeRequested++; else chunksRequested += (long)n;
         }
-        if (n < 0) { perror("recv failed"); break; }
-        if ((size_t)n < CHUNK_HEADER) continue;
-        if (datagrams++ == 0) firstDatagram = clock::now();
-        if (opt.lossPct > 0 && uni(rng) < opt.lossPct) { simulatedDrops++; continue; }
-        hostAddr = from;
-        haveHostAddr = true;
-        uint32_t id = getU32(buffer.data());
-        uint16_t idx = getU16(buffer.data() + 4);
-        uint16_t count = getU16(buffer.data() + 6);
-        if (count == 0 || idx >= count) continue;
+    };
 
-        if (!haveFrame || id != curId) {
-            if (haveFrame && (int32_t)(id - curId) < 0) continue;  // stale chunk from an older frame
-            if (haveFrame && curReceived < curCount) { dropped++; markLoss(); }  // previous frame never completed
-            if (haveFrame && id - curId > 1) { missing += id - curId - 1; markLoss(); }  // whole frames lost
-            haveFrame = true;
-            curId = id; curCount = count; curReceived = 0;
-            curCaptureUs = getU64(buffer.data() + 8);
-            chunks.assign(count, {});
-            got.assign(count, false);
-        }
-        if (count != curCount || got[idx]) continue;
-        chunks[idx].assign(buffer.begin() + CHUNK_HEADER, buffer.begin() + n);
-        got[idx] = true;
-        if (++curReceived < curCount) { maybeRequestKeyframe(curId); continue; }
-
-        // Frame complete: hand the whole H.264 packet to the decoder.
+    // Decode one complete frame (or skip it while frozen).
+    auto deliver = [&](Assembly& a) {
         size_t total = 0;
-        for (auto& c : chunks) total += c.size();
+        for (auto& c : a.chunks) total += c.size();
         av_packet_unref(packet);
-        if (av_new_packet(packet, (int)total) < 0) break;
+        if (av_new_packet(packet, (int)total) < 0) { stop = true; return; }
         size_t off = 0;
-        for (auto& c : chunks) { std::memcpy(packet->data + off, c.data(), c.size()); off += c.size(); }
-        packet->pts = curCaptureUs ? (int64_t)curCaptureUs : AV_NOPTS_VALUE;
+        for (auto& c : a.chunks) { std::memcpy(packet->data + off, c.data(), c.size()); off += c.size(); }
+        packet->pts = a.captureUs ? (int64_t)a.captureUs : AV_NOPTS_VALUE;
         assembled++;
 
         bool idr = containsIdr(packet->data, packet->size);
@@ -795,13 +883,13 @@ void runClient(const ClientOptions& opt) {
             if (opt.recovery) {
                 // Freeze on the last good picture instead of decoding garbage.
                 skipped++;
-                maybeRequestKeyframe(curId);
-                continue;
+                maybeRequestKeyframe(nextId);
+                return;
             }
             if (!startup) damaged++;  // decoded on a missing reference (old behaviour)
         }
 
-        if (avcodec_send_packet(codecCtx, packet) != 0) continue;
+        if (avcodec_send_packet(codecCtx, packet) != 0) return;
         while (avcodec_receive_frame(codecCtx, frame) == 0) {
             decoded++;
             double latencyMs = -1;
@@ -810,7 +898,7 @@ void runClient(const ClientOptions& opt) {
                 latenciesMs.push_back(latencyMs);
             }
             if (decoded == 1 || decoded % 30 == 0) {
-                double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                double secs = std::chrono::duration<double>(clock::now() - start).count();
                 std::cout << "Decoded " << decoded << " frames (" << frame->width << "x" << frame->height
                           << "), " << dropped << " incomplete dropped, " << secs << " s";
                 if (latencyMs >= 0) std::cout << ", latency " << latencyMs << " ms";
@@ -839,12 +927,162 @@ void runClient(const ClientOptions& opt) {
                 else std::cerr << "Could not write " << opt.snapshot << std::endl;
             }
         }
+    };
+
+    // After every datagram and every poll timeout: mark frames behind the
+    // newest one as late, ask for what they're missing, give up on frames that
+    // waited too long, and deliver everything that's ready, in order.
+    auto pump = [&]() {
+        if (!started) return;
+        auto now = clock::now();
+        // Frames older than the newest one that aren't complete are late.
+        for (uint32_t id = nextId; (int32_t)(id - newestId) < 0; id++) {
+            Assembly& a = pending[id];  // creates a placeholder for a frame never seen
+            if (a.count && a.received == a.count) continue;
+            if (!a.late) { a.late = true; a.lateSince = now; }
+        }
+        // NACK: late frames, plus chunk gaps inside the newest frame.
+        if (useNack) {
+            for (auto& [id, a] : pending) {
+                if (a.count && a.received == a.count) continue;
+                bool gapInNewest = id == newestId && a.count && a.maxIdx + 1 > a.received;
+                if (!a.late && !gapInNewest) continue;
+                auto retry = std::chrono::milliseconds((int)std::max<double>(NACK_RETRY_MS, 1.25 * srttMs));
+                if (a.nacks >= NACK_MAX_TRIES || now - a.lastNack < retry) continue;
+                std::vector<uint16_t> want;
+                if (a.count) {
+                    uint16_t upTo = a.late ? a.count : a.maxIdx;  // newest frame: only below the highest seen
+                    if (a.chunkAskedAt.empty()) a.chunkAskedAt.assign(a.count, a.wholeAskedAt);
+                    for (uint16_t i = 0; i < upTo; i++)
+                        if (!a.got[i]) {
+                            want.push_back(i);
+                            if (a.asks[i]++ == 0) a.chunkAskedAt[i] = now;
+                        }
+                    if (want.empty()) continue;
+                }
+                if (a.count == 0 && a.nacks == 0) a.wholeAskedAt = now;
+                sendNack(id, want, a.count == 0);
+                a.nacks++;
+                a.lastNack = now;
+            }
+        }
+        // Deliver in order; give up on the head frame once it has waited nackWait.
+        while (!stop) {
+            auto it = pending.find(nextId);
+            if (it == pending.end()) break;
+            Assembly& a = it->second;
+            if (a.count && a.received == a.count) {
+                if (a.late) {
+                    repaired++;
+                    repairMs.push_back(std::chrono::duration<double, std::milli>(now - a.lateSince).count());
+                }
+                deliver(a);
+            } else if (a.late && now - a.lateSince >= nackWait()) {
+                if (a.count) dropped++; else missing++;
+                markLoss();
+                maybeRequestKeyframe(nextId);
+            } else {
+                break;
+            }
+            pending.erase(it);
+            nextId++;
+        }
+    };
+
+    // One received datagram, after loss simulation and the --rtt delay.
+    auto handleDatagram = [&](const uint8_t* d, size_t n, const sockaddr_in& from) {
+        hostAddr = from;
+        haveHostAddr = true;
+        uint32_t id = getU32(d);
+        uint16_t idx = getU16(d + 4);
+        uint16_t count = getU16(d + 6);
+        if (count == 0 || idx >= count) return;
+
+        if (!started) { started = true; nextId = newestId = id; }
+        if ((int32_t)(id - nextId) < 0) { duplicates++; return; }  // already delivered or given up
+        if (id - nextId >= MAX_PENDING_FRAMES) {
+            // Far ahead (host restarted, or a long outage): drop what's pending and resync.
+            for (auto& [pid, a] : pending) { if (a.count) dropped++; else missing++; }
+            pending.clear();
+            markLoss();
+            nextId = newestId = id;
+        }
+        if ((int32_t)(id - newestId) > 0) newestId = id;
+        Assembly& a = pending[id];
+        if (a.count == 0) {
+            a.count = count;
+            a.captureUs = getU64(d + 8);
+            a.chunks.assign(count, {});
+            a.got.assign(count, false);
+            a.asks.assign(count, (uint8_t)a.nacks);  // a whole-frame NACK asked for every chunk
+        }
+        if (count != a.count || a.got[idx]) { duplicates++; return; }
+        if (a.asks[idx] > 0) {
+            // A resent chunk: round-trip sample measured from the first NACK that
+            // asked for it. If a repeat NACK was the one answered, this
+            // overestimates, which only makes repeats rarer until samples are clean.
+            auto askedAt = a.chunkAskedAt.empty() ? a.wholeAskedAt : a.chunkAskedAt[idx];
+            double sample = std::chrono::duration<double, std::milli>(clock::now() - askedAt).count();
+            srttMs = srttMs == 0 ? sample : 0.875 * srttMs + 0.125 * sample;
+        }
+        a.chunks[idx].assign(d + CHUNK_HEADER, d + n);
+        a.got[idx] = true;
+        a.received++;
+        a.maxIdx = std::max(a.maxIdx, idx);
+        pump();
+        if (broken) maybeRequestKeyframe(nextId);
+    };
+    // --rtt: datagrams wait here until their release time. Requests back to the
+    // host go out immediately, so the whole round trip is simulated on this side.
+    struct Delayed { clock::time_point at; std::vector<uint8_t> data; sockaddr_in from; };
+    std::deque<Delayed> delayQ;
+    const auto rtt = std::chrono::milliseconds(opt.rttMs);
+
+    while (!stop) {
+        // Wake up at least every few ms while something is waiting for repair,
+        // so a frame is given up on time even if no datagram arrives.
+        int timeoutMs = pending.empty() ? 100 : 5;
+        if (!delayQ.empty()) {
+            auto due = std::chrono::duration_cast<std::chrono::milliseconds>(delayQ.front().at - clock::now()).count();
+            timeoutMs = (int)std::max<long long>(0, std::min<long long>(timeoutMs, due));
+        }
+        pollfd pfd {sockfd, POLLIN, 0};
+        int pr = poll(&pfd, 1, timeoutMs);
+        if (pr < 0 && errno != EINTR) { perror("poll failed"); break; }
+        if (pr > 0) {
+            sockaddr_in from {};
+            socklen_t fromLen = sizeof(from);
+            ssize_t n = recvfrom(sockfd, buffer.data(), buffer.size(), 0, (sockaddr*)&from, &fromLen);
+            if (n < 0) { perror("recv failed"); break; }
+            if ((size_t)n >= CHUNK_HEADER) {
+                lastDatagram = clock::now();
+                if (datagrams++ == 0) firstDatagram = lastDatagram;
+                if (opt.lossPct > 0 && uni(rng) < opt.lossPct) simulatedDrops++;
+                else if (opt.rttMs > 0) delayQ.push_back({lastDatagram + rtt, std::vector<uint8_t>(buffer.begin(), buffer.begin() + n), from});
+                else handleDatagram(buffer.data(), (size_t)n, from);
+            }
+        }
+        while (!stop && !delayQ.empty() && delayQ.front().at <= clock::now()) {
+            Delayed dg = std::move(delayQ.front());
+            delayQ.pop_front();
+            handleDatagram(dg.data.data(), dg.data.size(), dg.from);
+        }
+        if (pr <= 0) {
+            pump();
+            maybeRequestKeyframe(nextId);
+            if (opt.idleTimeoutS > 0 && datagrams > 0 && delayQ.empty() &&
+                clock::now() - lastDatagram > std::chrono::seconds(opt.idleTimeoutS)) {
+                std::cout << "No data for " << opt.idleTimeoutS << " s, stopping." << std::endl;
+                break;
+            }
+        }
     }
     std::cout << "Client done: " << assembled << " frames reassembled, " << decoded
               << " decoded, " << dropped << " incomplete dropped, " << missing << " never arrived." << std::endl;
     if (opt.lossPct > 0)
         std::cout << "Simulated loss: dropped " << simulatedDrops << " of " << datagrams << " datagrams ("
                   << opt.lossPct << "% requested)" << std::endl;
+    if (opt.rttMs > 0) std::cout << "Simulated round trip: " << opt.rttMs << " ms" << std::endl;
     if (firstFrameMs >= 0)
         std::cout << "Time to first picture: " << firstFrameMs << " ms after the first datagram" << std::endl;
     std::cout << "Loss recovery (" << (opt.recovery ? "freeze + keyframe request" : "off") << "): "
@@ -857,6 +1095,17 @@ void runClient(const ClientOptions& opt) {
     if (opt.recovery) std::cout << "; " << skipped << " frames skipped while frozen, " << requestsSent << " keyframe requests sent";
     else std::cout << "; " << damaged << " frames decoded on a missing reference (visible artifacts)";
     std::cout << std::endl;
+    if (useNack) {
+        std::cout << "Retransmission (hold " << nackWait().count() << " ms): " << nacksSent << " NACKs sent ("
+                  << chunksRequested << " chunks + " << wholeRequested << " whole frames asked for), "
+                  << repaired << " late frames repaired, round trip ~" << srttMs << " ms";
+        if (!repairMs.empty()) {
+            double med, p95, mx;
+            sortedStats(repairMs, med, p95, mx);
+            std::cout << ", repair delay median " << med << " ms, p95 " << p95 << " ms, max " << mx << " ms";
+        }
+        std::cout << ", " << duplicates << " duplicate/late chunks ignored" << std::endl;
+    }
     if (!latenciesMs.empty()) {
         double med, p95, mx;
         sortedStats(latenciesMs, med, p95, mx);
@@ -879,17 +1128,23 @@ static void usage() {
     std::cerr <<
         "Usage:\n"
         "  AetherClient --host <client_ip> [--port N] [--size WxH] [--fps N] [--frames N]\n"
-        "               [--capture test|x11] [--display :0] [--no-recovery]\n"
+        "               [--capture test|x11] [--display :0] [--no-recovery] [--no-retransmit]\n"
         "  AetherClient --client [--port N] [--headless] [--frames N] [--snapshot out.ppm]\n"
         "               [--loss PCT] [--loss-seed N] [--no-recovery] [--idle-timeout S]\n"
+        "               [--no-nack] [--nack-wait MS] [--rtt MS]\n"
         "\n"
         "The host captures frames (a test pattern, or the X11 screen with --capture x11;\n"
         "--display defaults to $DISPLAY), encodes them as H.264 and sends them over\n"
         "UDP to <client_ip>:<port>. The client listens on <port> (default 5000),\n"
         "reassembles, decodes, and shows them (if built with OpenCV) or logs them.\n"
-        "After a lost frame the client freezes and asks the host for a keyframe;\n"
-        "--no-recovery restores the old decode-through-loss behaviour. --loss PCT\n"
-        "drops that share of received datagrams at random, to test this locally.\n";
+        "When chunks go missing the client first asks the host to resend them (NACK)\n"
+        "and holds later frames for up to --nack-wait ms (default 60); --no-nack\n"
+        "skips that. If the frame still can't be completed the client freezes and\n"
+        "asks the host for a keyframe; --no-recovery (on both sides) turns both off\n"
+        "and restores the old decode-through-loss behaviour (host --no-retransmit\n"
+        "ignores NACKs only, to test the keyframe fallback). --loss PCT\n"
+        "drops that share of received datagrams at random, and --rtt MS holds each\n"
+        "received datagram MS ms (a simulated round trip), to test this locally.\n";
 }
 
 int main(int argc, char* argv[]) {
@@ -915,7 +1170,8 @@ int main(int argc, char* argv[]) {
             else if (a == "--frames") opt.maxFrames = intArg(i, "--frames");
             else if (a == "--capture" && i + 1 < argc) opt.capture = argv[++i];
             else if (a == "--display" && i + 1 < argc) opt.display = argv[++i];
-            else if (a == "--no-recovery") opt.keyframeRequests = false;
+            else if (a == "--no-recovery") { opt.keyframeRequests = false; opt.retransmit = false; }
+            else if (a == "--no-retransmit") opt.retransmit = false;
             else if (a == "--size" && i + 1 < argc && std::sscanf(argv[++i], "%dx%d", &opt.width, &opt.height) == 2) {}
             else { usage(); return 1; }
         }
@@ -945,6 +1201,15 @@ int main(int argc, char* argv[]) {
             else if (a == "--snapshot" && i + 1 < argc) opt.snapshot = argv[++i];
             else if (a == "--frames") opt.maxFrames = intArg(i, "--frames");
             else if (a == "--no-recovery") opt.recovery = false;
+            else if (a == "--no-nack") opt.nack = false;
+            else if (a == "--rtt") {
+                opt.rttMs = (int)intArg(i, "--rtt");
+                if (opt.rttMs < 0) { std::cerr << "--rtt must be >= 0\n"; return 1; }
+            }
+            else if (a == "--nack-wait") {
+                opt.nackWaitMs = (int)intArg(i, "--nack-wait");
+                if (opt.nackWaitMs < 0) { std::cerr << "--nack-wait must be >= 0\n"; return 1; }
+            }
             else if (a == "--idle-timeout") opt.idleTimeoutS = (int)intArg(i, "--idle-timeout");
             else if (a == "--loss-seed") opt.lossSeed = (unsigned)intArg(i, "--loss-seed");
             else if (a == "--loss" && i + 1 < argc) {

@@ -12,7 +12,7 @@ Aether is an experiment in peer-to-peer cloud gaming: one machine (the **host**)
 | Latency measurement | **Works.** Every frame carries its capture time; the client reports capture-to-decode latency (median / p95 / max). Loopback in the cloud: ~2 ms median at 720p30. Across two machines the number is only as good as their clock sync (NTP/chrony). |
 | Client display | OpenCV window if OpenCV is found at build time; otherwise headless (decode + log). |
 | Resource monitor | CPU, memory and disk on Linux/Windows; GPU via NVML when available. Printed by the host once a second. |
-| Packet loss | **Handled.** After a lost frame the client freezes on the last good picture instead of decoding garbage and asks the host for a keyframe; the host makes its next frame an IDR frame. A client that joins mid-stream asks the same way. Loopback with 2% simulated loss: a clean picture again after ~67 ms median (vs ~770 ms waiting for the regular once-a-second keyframe, with 176 of 300 frames visibly corrupted). |
+| Packet loss | **Handled.** Missing chunks are first re-requested (NACK): the host keeps the last ~1 s of encoded frames and resends just those chunks, and the client holds later frames until the gap is filled. Only if that fails does the client freeze on the last good picture and ask for a keyframe. Loopback, 300 frames, simulated loss and round trip: at 5% loss / 40 ms RTT, **1 freeze and 298/300 frames shown** vs 30 freezes and 160/300 with keyframe requests alone (and 207 visibly corrupted frames with no recovery at all). The cost is delay: while a chunk is being repaired the frames behind it wait, so capture-to-decode p95 goes from ~43 to ~116 ms in that run. Not yet measured on a real network. |
 | Signaling (pairing host and client) | **Works.** Both sides join a named room on the WebSocket signaling server; `scripts/aether_connect.py` then starts the stream with the address the server saw, so nobody types an IP. Tested on one machine (loopback and the machine's own LAN address). |
 | React frontend | A page that sends a sample resource request through the signaling server's broadcast. Not connected to the streamer. |
 | Audio, authentication, NAT traversal | Not started. |
@@ -50,7 +50,7 @@ On a cluster without root (e.g. NCSA Delta), `build_libs.sh` builds NASM, FFmpeg
 
 The host captures the whole screen and scales it to `--size`. The client prints capture-to-decode latency every 30 frames and a median / p95 / max summary when it exits (`--frames N` makes it exit; `--snapshot out.ppm` saves the last frame it decoded).
 
-After a loss the client freezes and requests a keyframe (see "How the stream works"). `--no-recovery` on either side turns that off, for comparison. `--loss PCT` on the client drops that share of received datagrams at random (`--loss-seed N`), so you can try it without a bad network; `--idle-timeout S` makes the client exit and print its summary once the stream has been silent for S seconds.
+After a loss the client asks for the missing chunks, and if they don't arrive in time it freezes and requests a keyframe (see "How the stream works"). Client `--no-nack` skips the resend step (keyframe requests only), host `--no-retransmit` ignores resend requests (to exercise the fallback), and `--no-recovery` on both sides turns all of it off, for comparison. `--loss PCT` on the client drops that share of received datagrams at random (`--loss-seed N`), and `--rtt MS` holds every received datagram MS ms to simulate a round trip, so you can try it without a bad network; `--nack-wait MS` is the minimum time a frame is held for repair (default 60); `--idle-timeout S` makes the client exit and print its summary once the stream has been silent for S seconds.
 
 The host sends to the client, so the host needs the client's IP and the client's UDP port must be reachable (same network or a forwarded port; there's no NAT traversal yet).
 
@@ -76,7 +76,7 @@ Quick check on one machine:
 ```bash
 scripts/loopback_test.sh      # streams 120 frames over 127.0.0.1, expects 90 decoded
 scripts/signaling_test.sh     # same, but paired through the signaling server by room name
-scripts/loss_test.sh          # 2% simulated loss with and without recovery, plus a late join (LOSS=5 to change)
+scripts/loss_test.sh          # simulated loss in 4 modes (NACK, keyframe-only, fallback, none) + late join (LOSS=5 RTT=40 to change)
 python scripts/test_signaling.py   # signaling protocol checks (no AetherClient needed)
 scripts/x11_capture_test.sh   # starts Xvfb with xclock/xeyes/xlogo, streams it, saves the last frame
 USE_DISPLAY=:0 scripts/x11_capture_test.sh   # same, with your own desktop
@@ -105,7 +105,18 @@ Open two browser tabs; "Send Resource Request" in one shows up in the other. Mes
 - **Capture:** `--capture x11` opens FFmpeg's `x11grab` input device on the display, decodes its raw BGR0 frames and converts them to YUV420P at the output size with `swscale`. The default `--capture test` is a moving test pattern.
 - **Transport:** each encoded frame is sent as UDP datagrams of at most 1,216 bytes: a 16-byte header (`frame_id`, `chunk_index`, `chunk_count`, `capture_us`) plus up to 1,200 bytes of H.264. This keeps keyframes under the MTU instead of failing with `EMSGSIZE` or relying on IP fragmentation.
 - **Client:** reassembles chunks per `frame_id`, drops a frame if a newer one starts before it completed, and hands complete frames to the FFmpeg decoder. It logs how many frames were decoded and dropped.
-- **Loss recovery:** every P-frame references the one before it, so one lost frame corrupts every frame until the next keyframe (up to a second at the default GOP). When a frame is incomplete or a `frame_id` is skipped, the client stops feeding the decoder until a frame with an IDR slice arrives, and sends an 8-byte `AKFR` + last `frame_id` datagram back to the address the video came from, repeating every 100 ms while it waits. The host checks its socket between frames, accepts requests only from the client's IP, and marks the next frame `AV_PICTURE_TYPE_I` (x264 `forced-idr`), at most once every 3 frames. The client's exit summary reports losses, time to a clean picture (median / p95 / max), frames skipped while frozen and requests sent; the host reports requests received and keyframes forced. Requests go back to the host's sending port, which ordinary stateful firewalls allow as a reply; across NAT this needs the same traversal work as the stream itself.
+- **Loss recovery:** every P-frame references the one before it, so one lost frame corrupts every frame until the next keyframe (up to a second at the default GOP). When a frame is incomplete or a `frame_id` is skipped, the client stops feeding the decoder until a frame with an IDR slice arrives, and sends an 8-byte `AKFR` + last `frame_id` datagram back to the address the video came from, repeating every 100 ms while it waits. The host answers requests as they arrive while it waits for the next frame, accepts requests only from the client's IP, and marks the next frame `AV_PICTURE_TYPE_I` (x264 `forced-idr`), at most once every 3 frames. The client's exit summary reports losses, time to a clean picture (median / p95 / max), frames skipped while frozen and requests sent; the host reports requests received and keyframes forced. Requests go back to the host's sending port, which ordinary stateful firewalls allow as a reply; across NAT this needs the same traversal work as the stream itself.
+
+- **Retransmission (NACK):** a keyframe is a big hammer for one lost 1,200-byte chunk (a freeze of at least a round trip plus a frame, and a bitrate spike), so the client tries a resend first. It delivers frames to the decoder strictly in `frame_id` order and keeps up to 64 in a reorder buffer. When a chunk index is skipped inside a frame, or a newer frame arrives while an older one is incomplete, it sends `ANAK` + `frame_id` + the missing chunk indices (or `0xFFFF` = the whole frame, when a `frame_id` never showed up at all). The host keeps its last 32 encoded frames and resends those chunks unchanged, immediately. The client measures the round trip from these resends and repeats a NACK only once its answer is overdue (1.25 × RTT, at least 20 ms, at most 3 tries). A frame that is still incomplete after the hold time (`--nack-wait`, default 60 ms, raised to 2.5 × RTT so a lost resend can be retried, capped at 250 ms) is given up and the keyframe path above takes over. Trade-off: frames behind a gap wait for it, so repaired stretches add about one round trip of delay instead of a freeze. Old clients never send NACKs; a new client talking to an old host just falls back to keyframes after the hold.
+
+  | 300 frames, loopback | 2% loss, 0 ms RTT | 5% loss, 40 ms RTT | 10% loss, 40 ms RTT |
+  | --- | --- | --- | --- |
+  | NACK + keyframe fallback (default) | 0 freezes, 300/300 shown | 1 freeze, 298/300 | 0 freezes, 300/300 |
+  | keyframe requests only (`--no-nack`) | 19 freezes, 241/300 | 30 freezes, 160/300 | 28 freezes, 82/300 |
+  | no recovery | 176 corrupted frames | 207 corrupted | 177 corrupted |
+  | capture-to-decode p95, NACK vs keyframe-only | 3.2 vs 3.0 ms | 116 vs 43 ms | 143 vs 43 ms |
+
+  From `scripts/loss_test.sh` (seed 7; RTT is simulated by delaying received datagrams, so latency includes the whole simulated round trip). Simulated loss is independent per datagram; real Wi-Fi loss comes in bursts, which this hasn't been tested against.
 
 ## Layout
 
@@ -123,7 +134,7 @@ docs/                  README images
 
 - Wayland/PipeWire capture, and the BGRA → YUV420P conversion for the Windows path
 - A two-machine run with latency and real-network loss numbers
-- Smarter loss handling: retransmitting a single missing chunk (NACK) or forward error correction, so small losses don't cost a keyframe; adapting bitrate to the measured loss
+- Smarter loss handling: NACK is done; next is forward error correction for high-RTT links where a resend arrives too late, and adapting bitrate to the measured loss
 - Audio, authentication and a trust model for sharing resources
 
 ## Credits
