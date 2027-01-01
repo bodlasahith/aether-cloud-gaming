@@ -15,6 +15,18 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavformat libavut
 add_executable(AetherClient main.cpp resource_monitor.cpp)
 target_link_libraries(AetherClient PRIVATE PkgConfig::FFMPEG)
 
+option(AETHER_WITH_X11GRAB "Linux screen capture via FFmpeg's x11grab (libavdevice)" ON)
+if(AETHER_WITH_X11GRAB AND NOT WIN32)
+  pkg_check_modules(AVDEVICE QUIET IMPORTED_TARGET libavdevice)
+  if(AVDEVICE_FOUND)
+    target_compile_definitions(AetherClient PRIVATE AETHER_WITH_X11GRAB)
+    target_link_libraries(AetherClient PRIVATE PkgConfig::AVDEVICE)
+    message(STATUS "Aether: libavdevice ${AVDEVICE_VERSION} found, host can capture the X11 screen")
+  else()
+    message(STATUS "Aether: libavdevice not found, host streams a test pattern only")
+  endif()
+endif()
+
 if(AETHER_WITH_OPENCV)
   # build_libs.sh puts OpenCV's CMake config here.
   list(APPEND CMAKE_PREFIX_PATH "$ENV{HOME}/opencv_build")
